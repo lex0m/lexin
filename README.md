@@ -4,7 +4,7 @@
 
 **微信界面美化 + 本地功能增强** · Xposed / LSPosed 模块
 
-![version](https://img.shields.io/badge/version-1.7.22-4A6CF7?style=flat-square)
+![version](https://img.shields.io/badge/version-1.7.23-4A6CF7?style=flat-square)
 ![platform](https://img.shields.io/badge/Android-9%20~%2016-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![wechat](https://img.shields.io/badge/微信-8.0.72%20~%208.0.80-07C160?style=flat-square&logo=wechat&logoColor=white)
 ![size](https://img.shields.io/badge/APK-1.9%20MB-8A8F9A?style=flat-square)
@@ -79,7 +79,7 @@
 
 ## 安装
 
-1. 装 [`lexin-1.7.22.apk`](../../releases)（或本仓库根目录的 APK）
+1. 装 [`lexin-1.7.23.apk`](../../releases)（或本仓库根目录的 APK）
 2. LSPosed 里勾选「乐信」，**作用域只勾微信**
 3. 强行停止微信，重新打开
 
@@ -183,6 +183,21 @@ sh tools/build-audio.sh --test   # 重编音频库并自测
 ---
 
 ## 更新日志
+
+### v1.7.23（2026-12-01）— 版本/框架判据收口，外加一处「每帧重扫 286 MB」的修正
+
+这一版不加功能，全靠真机证据收口判定逻辑：
+
+- **版本读取**：失败可重试，`HostInfo` 与 `WxVersion` 共用同一份快照；64 位 versionCode 完整保留（不再被截成 0）；带文字后缀的版本（`8.0.80(3220)`）用标准三段名索引锚点，原名只留在诊断行
+- **锚点缓存**：按「版本名 + 完整 versionCode」隔离，未知版本不读写共享学习缓存；版本查询恢复后自动清掉未知阶段的空结果重新解析
+- **框架识别**：只认宿主 base/split 里的注入产物（`assets/lspatch|npatch/`），不拿文件名、也不拿 loader 关系当 Root/品牌证据；判不出来就显示「Xposed API（实现未确认）」，不再猜
+- **转码**：内嵌框架也可能另装模块 App，不再仅凭框架标签就拒绝启动
+- **Android 9**：目录监听改用旧系统也有的 `MediaStore.Files`，把 API 29 的 Downloads 集合隔离出去；注册失败可重试，成功才封口
+- **前台服务**：启动失败或超时即停，不再用闹钟自动复活；Android 15 + target 35 下不从开机广播拉起 `dataSync` 服务
+- **诊断**：不再把 Android 9–15 整段宣称为已验证
+- **审查补的一处**：框架识别在「实现未确认」时不能缓存结论，旧代码于是每次状态快照、每次开面板都要重开微信 286 MB 的 base.apk 遍历中央目录（本机实测冷读 0.47 s）。现在按 base+split 的路径签名缓存扫描结果，`invalidate()` 时作废
+
+> 源码目录里的 `tests/` 是这一版新加的：13 项 unittest 会真的编译并执行 Java 代码（Android API 替身），覆盖 API 28–36 的选定分支与构建故障注入。**这不等于微信/框架组合已完成真机适配。**
 
 ### v1.7.22（2026-11-17）— 免 root 框架自审：修掉三处「真机不生效」
 
