@@ -29,7 +29,7 @@ if name == "aapt2":
             z.writestr("AndroidManifest.xml", b"fixture")
             z.writestr("resources.arsc", b"fixture")
     elif action == "dump":
-        print("package: name='io.github.lex0m.lexin' versionCode='81' versionName='1.7.32'")
+        print("package: name='io.github.lex0m.lexin' versionCode='82' versionName='1.7.33'")
         if mode == "badging": sys.exit(11)
     else:
         sys.exit(99)
@@ -83,8 +83,8 @@ class BuildTests(unittest.TestCase):
                         APKSIGNER_JAR=str(root / 'signer.jar'), WXMOD_DIR=str(root),
                         LEXIN_KEYSTORE=str(root / 'test.ks'), LEXIN_ANCHOR_SALT_FILE=str(root / 'anchor.salt'),
                         LEXIN_KS_PASS='test fixture', LEXIN_KEY_PASS='test fixture')
-        self.old = {'lexin-1.7.32.apk': b'old apk', 'lexin.apk': b'old apk',
-                    'mapping-1.7.32-81.txt': b'old mapping', 'SHA256SUMS': b'old hashes',
+        self.old = {'lexin-1.7.33.apk': b'old apk', 'lexin.apk': b'old apk',
+                    'mapping-1.7.33-82.txt': b'old mapping', 'SHA256SUMS': b'old hashes',
                     'lexin-1.7.22.apk': b'history', 'lexin-1.7.22.apk.idsig': b'history signature'}
         for name, data in self.old.items():
             (self.dist / name).write_bytes(data)
@@ -117,10 +117,10 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout)
         self.assert_clean()
         release = self.snapshot()
-        self.assertNotEqual(release['lexin-1.7.32.apk'], self.old['lexin-1.7.32.apk'])
-        self.assertEqual(release['lexin.apk'], release['lexin-1.7.32.apk'])
+        self.assertNotEqual(release['lexin-1.7.33.apk'], self.old['lexin-1.7.33.apk'])
+        self.assertEqual(release['lexin.apk'], release['lexin-1.7.33.apk'])
         with zipfile.ZipFile(self.dist / 'lexin.apk') as z:
-            self.assertIn(b'versionCode=81', z.read('assets/build-info.txt'))
+            self.assertIn(b'versionCode=82', z.read('assets/build-info.txt'))
         for name in ('lexin-1.7.22.apk', 'lexin-1.7.22.apk.idsig'):
             self.assertEqual(release[name], self.old[name])
         self.fixture_map.write_text('debug mapping')
@@ -128,12 +128,12 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout)
         self.assert_clean()
         debug = self.snapshot()
-        self.assertEqual(debug['mapping-1.7.32-81-debug.txt'], b'debug mapping')
+        self.assertEqual(debug['mapping-1.7.33-82-debug.txt'], b'debug mapping')
         for name in set(release) - {'SHA256SUMS'}:
             self.assertEqual(debug[name], release[name])
         hashes = subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=self.dist, check=True,
                                 capture_output=True, text=True)
-        self.assertIn('lexin-1.7.32-debug.apk: OK', hashes.stdout)
+        self.assertIn('lexin-1.7.33-debug.apk: OK', hashes.stdout)
 
     def test_active_lock_is_not_removed(self):
         lock = self.project / '.tmp-build.lock'
@@ -144,7 +144,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), self.old)
 
     def test_source_digest_covers_real_inputs_not_build_outputs(self):
-        self.assertEqual(read_manifest_version(self.project / 'AndroidManifest.xml'), ('1.7.32', '81'))
+        self.assertEqual(read_manifest_version(self.project / 'AndroidManifest.xml'), ('1.7.33', '82'))
         orig = source_digest(self.project)
         (self.dist / 'scratch').write_bytes(b'irrelevant')
         self.assertEqual(source_digest(self.project), orig)

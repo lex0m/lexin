@@ -231,7 +231,7 @@ final class Stealth {
             XposedBridge.hookAllMethods(apm, "getInstalledPackages", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam p) {
-                    stripPackages(p.getResult());
+                    try { stripPackages(p.getResult()); } catch (Throwable ignored) { }
                 }
             });
             n++;
@@ -243,7 +243,7 @@ final class Stealth {
             XposedBridge.hookAllMethods(apm, "getInstalledApplications", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam p) {
-                    stripApps(p.getResult());
+                    try { stripApps(p.getResult()); } catch (Throwable ignored) { }
                 }
             });
             n++;

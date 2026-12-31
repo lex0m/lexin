@@ -229,7 +229,7 @@ final class Features {
                         new de.robv.android.xposed.XC_MethodHook() {
                             @Override
                             protected void afterHookedMethod(MethodHookParam p) {
-                                Probe.hit("hook 活性");
+                                try { Probe.hit("hook 活性"); } catch (Throwable ignored) { }
                             }
                         });
                 Log.d("svc-core: runtime probe armed on " + lui.getName()

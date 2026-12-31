@@ -4,7 +4,7 @@
 
 **微信界面美化和本地功能增强的 Xposed 模块**
 
-![version](https://img.shields.io/badge/version-1.7.32-4A6CF7?style=flat-square)
+![version](https://img.shields.io/badge/version-1.7.33-4A6CF7?style=flat-square)
 ![platform](https://img.shields.io/badge/Android-9%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![wechat](https://img.shields.io/badge/微信-8.0.72%20~%208.0.81-07C160?style=flat-square&logo=wechat&logoColor=white)
 ![size](https://img.shields.io/badge/APK-1.9%20MB-8A8F9A?style=flat-square)
@@ -162,4 +162,4 @@ dist/           构建产物（lexin.apk）
 - 使用模块产生的后果由使用者自己承担。
 - 项目以 MIT 协议开源，详见 [LICENSE](LICENSE)。
 
-更新记录见 [更新说明-v1.7.32.md](更新说明-v1.7.32.md)，历史版本见 [VERSIONS.md](VERSIONS.md)。
+更新记录见 [更新说明-v1.7.33.md](更新说明-v1.7.33.md)，历史版本见 [VERSIONS.md](VERSIONS.md)。

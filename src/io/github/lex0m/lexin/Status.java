@@ -57,6 +57,11 @@ final class Status {
     private static volatile boolean noteDirty = false;
 
     static void note(String feature, String text) {
+        // v1.7.33：文本没变就不置脏、不触发推送。SelfCheck 每 15 秒会报一次「hook 机制在用」，
+        // 以前每次都触发一次跨进程状态推送（ColorOS 上等于每 15 秒唤醒一次），纯属噪音。
+        Probe.Row old = Probe.row(feature);
+        String prev = old == null ? null : old.note;
+        if (text == null ? prev == null : text.equals(prev)) return;
         Probe.note(feature, text);
         noteDirty = true;
         // 有新的诊断信息就尽快推一份出去（节流在 Features 里），

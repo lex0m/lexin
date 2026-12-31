@@ -46,7 +46,7 @@ final class SelfCheck {
             XposedBridge.hookMethod(m, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam p) {
-                    Probe.hit(F);
+                    try { Probe.hit(F); } catch (Throwable ignored) { }
                 }
             });
             Status.armed(F, 1);

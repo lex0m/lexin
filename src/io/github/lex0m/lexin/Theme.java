@@ -462,7 +462,7 @@ final class Theme {
                     XposedBridge.hookMethod(m, new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam p) {
-                            applyBackground(p.thisObject);
+                            try { applyBackground(p.thisObject); } catch (Throwable ignored) { }
                         }
                     });
                     hits++;

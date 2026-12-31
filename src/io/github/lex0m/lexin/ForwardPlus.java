@@ -2294,8 +2294,10 @@ final class ForwardPlus {
                     XposedBridge.hookMethod(m, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam p) {
-                            if (!Prefs.onDefault(Prefs.K_FWD_SELECT)) return;
-                            p.args[0] = Boolean.TRUE;
+                            try {
+                                if (!Prefs.onDefault(Prefs.K_FWD_SELECT)) return;
+                                p.args[0] = Boolean.TRUE;
+                            } catch (Throwable ignored) { }
                         }
                     });
                     hits++;

@@ -46,6 +46,8 @@ final class WorkDirWatcher {
      * 没活还挂着就是纯耗电（用户反馈过的"待机掉电"）。
      */
     private static volatile long lastAt = System.currentTimeMillis();
+    /** 无「所有文件访问」时避免每次 MediaStore 变化都起线程/刷日志。 */
+    private static volatile long lastNoPermAt = 0L;
 
     /** App 启动时调一次；重复调用无副作用。 */
     static synchronized void install(Context ctx) {
@@ -110,6 +112,19 @@ final class WorkDirWatcher {
     static void drain(final Context ctx, final Runnable done) {
         if (ctx == null) { if (done != null) done.run(); return; }
         lastAt = System.currentTimeMillis();
+        // v1.7.33：没权限时在调用线程直接返回。诊断日志里一次启动出现 7 次
+        // 「no storage permission, skip drain」，每次都是一条新线程；ColorOS 后台受限时
+        // 这种无意义唤醒只会添乱。
+        if (!hasAllFiles(ctx)) {
+            long now = System.currentTimeMillis();
+            if (now - lastNoPermAt > 5000L) {
+                lastNoPermAt = now;
+                Log.a(T + "no storage permission, skip drain");
+                if (android.os.Build.VERSION.SDK_INT >= 30) Notice.askAllFiles(ctx);
+            }
+            if (done != null) done.run();
+            return;
+        }
         if (!draining.compareAndSet(false, true)) {
             if (done != null) {
                 boolean runNow;
@@ -126,14 +141,6 @@ final class WorkDirWatcher {
                 @Override
                 public void run() {
                     try {
-                        if (!hasAllFiles(ctx)) {
-                            // 没权限时以前是静默 return：微信把文件推进来了，乐信什么都不做、
-                            // 也不告诉用户，看起来就是"导出功能坏了"。现在给一次可见通知（同进程只发一次）。
-                            Log.a(T + "no storage permission, skip drain");
-                            // API 29 没有「所有文件访问」这个设置页（通知点了也无处可去），只记录。
-                            if (android.os.Build.VERSION.SDK_INT >= 30) Notice.askAllFiles(ctx);
-                            return;
-                        }
                         java.io.File dir = pendingDir();
                         if (dir == null || !dir.isDirectory()) return;
                         java.io.File[] files = dir.listFiles();

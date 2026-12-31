@@ -41,11 +41,13 @@ final class Limits {
                     XposedBridge.hookMethod(m, new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam p) {
-                            if (!Prefs.onDefault(Prefs.K_LIMITS)) return;
-                            Object r = p.getResult();
-                            if (r instanceof Integer && ((Integer) r) < WIDE) {
-                                p.setResult(WIDE);
-                            }
+                            try {
+                                if (!Prefs.onDefault(Prefs.K_LIMITS)) return;
+                                Object r = p.getResult();
+                                if (r instanceof Integer && ((Integer) r) < WIDE) {
+                                    p.setResult(WIDE);
+                                }
+                            } catch (Throwable ignored) { }
                         }
                     });
                     hits++;

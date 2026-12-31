@@ -185,6 +185,27 @@ class HardeningTests(unittest.TestCase):
         chunk = sp[i:i + 1500]
         self.assertIn('}).start();', chunk)
 
+    def test_status_note_unchanged_does_not_push(self):
+        s = read('Status.java')
+        note = s[s.index('static void note(String feature, String text)'):s.index('static boolean consumeNoteDirty()')]
+        self.assertIn('if (text == null ? prev == null : text.equals(prev)) return;', note)
+        self.assertLess(note.index('text.equals(prev)'), note.index('Features.pushSoon()'))
+
+    def test_no_permission_drain_skips_thread_and_throttles_log(self):
+        w = read('WorkDirWatcher.java')
+        self.assertIn('lastNoPermAt', w)
+        drain = w[w.index('static void drain(final Context ctx, final Runnable done)'):w.index('private static void finishDrain')]
+        self.assertIn('if (!hasAllFiles(ctx)) {', drain)
+        self.assertLess(drain.index('if (!hasAllFiles(ctx)) {'), drain.index('draining.compareAndSet'))
+        self.assertIn('now - lastNoPermAt > 5000L', drain)
+
+    def test_adblock_hook_callbacks_guarded(self):
+        a = read('AdBlock.java')
+        chunks = a.split('protected void beforeHookedMethod(MethodHookParam p)')[1:]
+        self.assertEqual(len(chunks), 3)
+        for c in chunks:
+            self.assertIn('try {', c[:200])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
