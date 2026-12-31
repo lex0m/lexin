@@ -267,7 +267,7 @@ final class Settings {
         try {
             // 这个界面在模块的包名下（不是宿主），所以 intent 要指向自己的包，并以新任务启动。
             Intent i = new Intent();
-            i.setClassName("io.github.lex0m.lexin", "io.github.lex0m.lexin.SettingsActivity");
+            i.setClassName(Veil.PKG, Veil.ACT_SETTINGS);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             from.startActivity(i);
         } catch (Throwable ignored) {

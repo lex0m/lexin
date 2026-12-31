@@ -84,6 +84,12 @@ final class WxAccount {
 
     private static String read(Context host, String key) {
         try {
+            if (host == null) return null;
+            // v1.7.32：模块自己的进程（SettingsActivity/ThemeActivity）读不到微信的
+            // SharedPreferences；以前无条件 getSharedPreferences("com.tencent.mm_preferences")
+            // 会在模块私有目录创建一个同名的空 prefs 文件（既是无效读取，也留下指纹）。
+            String pkg = host.getPackageName();
+            if (pkg == null || !Veil.HOST.equals(pkg)) return null;
             SharedPreferences sp = host.getSharedPreferences(HOST_PREFS, Context.MODE_PRIVATE);
             String v = sp.getString(key, null);
             return clean(v);

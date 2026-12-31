@@ -33,6 +33,15 @@ final class AutoScan {
     private static volatile boolean finished = false;
     private static volatile long startedAt = 0L;
     private static volatile Runnable onFinished;
+    /**
+     * 一次扫描的总时长上限（v1.7.27）。
+     *
+     * 纯 Java 逐 dex 抠字符串，在 286 MB / 十几个 classesN.dex 的包上，
+     * 低端机可能跑到几十秒 —— 它跑在微信进程的后台线程里，会把 CPU 抢走（发热、掉帧）。
+     * 到点就收工：已经找到的照样用，没找到的留给下次启动（结果已落学习缓存）。
+     */
+    private static final long MAX_SCAN_MS = 60_000L;
+    private static volatile long deadline = 0L;
 
     /** 广播槽位没解析出来 —— 由 Anchors 在解析失败时调用。 */
     static void markUnresolved(String slot) {
@@ -59,6 +68,7 @@ final class AutoScan {
             if (finished || running) return;
             running = true;
             startedAt = System.currentTimeMillis();
+            deadline = startedAt + MAX_SCAN_MS;
         }
         Thread t = new Thread(new Runnable() {
             @Override
@@ -177,6 +187,10 @@ final class AutoScan {
                 dexCount++;
                 byte[] data = read(zip, e);
                 if (data == null) continue;
+                if (System.currentTimeMillis() > deadline) {
+                    Log.d(T + "deadline hit after " + dexCount + " dex, keep partial results");
+                    break;
+                }
                 scanBytes(data, prefixes, prefixSlot, broad, stringSlots, stringWanteds, want);
                 data = null;
             }

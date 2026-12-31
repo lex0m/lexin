@@ -1,0 +1,18 @@
+test_active_lock_is_not_removed (test_build.BuildTests.test_active_lock_is_not_removed) ... ok
+test_failures_preserve_all_outputs (test_build.BuildTests.test_failures_preserve_all_outputs) ... ok
+test_source_digest_covers_real_inputs_not_build_outputs (test_build.BuildTests.test_source_digest_covers_real_inputs_not_build_outputs) ... ok
+test_success_and_debug_isolation (test_build.BuildTests.test_success_and_debug_isolation) ... ok
+test_anchors_recover_unknown_cache_and_use_suffix_table (test_compat.CompatTests.test_anchors_recover_unknown_cache_and_use_suffix_table) ... ok
+test_boot_fgs_api28_through36 (test_compat.CompatTests.test_boot_fgs_api28_through36) ... ok
+test_framework_base_split_and_false_positive (test_compat.CompatTests.test_framework_base_split_and_false_positive) ... ok
+test_full_long_version (test_compat.CompatTests.test_full_long_version) ... ok
+test_injected_scan_cached_per_apk (test_compat.CompatTests.test_injected_scan_cached_per_apk) ... ok
+test_metadata_retry_and_normalization (test_compat.CompatTests.test_metadata_retry_and_normalization) ... ok
+test_service_lifecycle_api28_through36 (test_compat.CompatTests.test_service_lifecycle_api28_through36) ... ok
+test_window_lifecycle (test_holo.HoloTests.test_window_lifecycle) ... ok
+test_registration_recovery_and_api_uri (test_watcher.WatcherTests.test_registration_recovery_and_api_uri) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 25.301s
+
+OK

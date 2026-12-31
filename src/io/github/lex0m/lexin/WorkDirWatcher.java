@@ -37,12 +37,31 @@ final class WorkDirWatcher {
      */
     private static final java.util.concurrent.atomic.AtomicBoolean draining =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** 等待当前这一轮扫描结束的回调（JobService 收尾用）：并发 drain 不能提前回调。 */
+    private static final java.util.ArrayList<Runnable> DRAIN_WAITERS = new java.util.ArrayList<>();
     private static ContentObserver observer;
+    /**
+     * 最近一次有意义的动作（v1.7.27）：装监听、收到变更、真的转了一个文件都算。
+     * 常驻前台服务靠它判断"还有没有活要干"——MIUI/MilletPolicy 每 5 秒轮询一次常驻服务，
+     * 没活还挂着就是纯耗电（用户反馈过的"待机掉电"）。
+     */
+    private static volatile long lastAt = System.currentTimeMillis();
 
     /** App 启动时调一次；重复调用无副作用。 */
-    static void install(Context ctx) {
-        if (ctx == null || armed) return;
-        armed = true;
+    static synchronized void install(Context ctx) {
+        if (ctx == null) return;
+        installObserverLocked(ctx);
+        drain(ctx);
+    }
+
+    /** 只装 ContentObserver，不立即扫描（JobService 用：先装观察者，再由自己掌握 drain 完成时机）。 */
+    static synchronized void installObserver(Context ctx) {
+        if (ctx == null) return;
+        installObserverLocked(ctx);
+    }
+
+    private static void installObserverLocked(Context ctx) {
+        if (armed) return;
         final Context app = ctx.getApplicationContext() == null ? ctx : ctx.getApplicationContext();
         try {
             observer = new ContentObserver(new Handler(Looper.getMainLooper())) {
@@ -53,14 +72,22 @@ final class WorkDirWatcher {
                     drain(app);
                 }
             };
-            app.getContentResolver().registerContentObserver(
-                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, true, observer);
+            Uri collection = android.os.Build.VERSION.SDK_INT >= 29
+                    ? Api29.downloads() : MediaStore.Files.getContentUri("external");
+            app.getContentResolver().registerContentObserver(collection, true, observer);
+            armed = true; // 只有注册真正成功才封口；权限/系统初始化失败后仍能重试。
+            lastAt = System.currentTimeMillis();
             Log.a(T + "observer armed");
         } catch (Throwable t) {
+            observer = null;
+            armed = false;
             Log.a(T + "observer failed: " + t.getClass().getSimpleName());
         }
-        // 启动先扫一遍：进程被杀期间积累的请求不能漏
-        drain(app);
+    }
+
+    /** 单独隔离 API 29 类型引用，Android 9 走 Files 集合。 */
+    private static final class Api29 {
+        static Uri downloads() { return MediaStore.Downloads.EXTERNAL_CONTENT_URI; }
     }
 
     /**
@@ -73,38 +100,82 @@ final class WorkDirWatcher {
      *   拿到「所有文件访问」权限后直接读目录才是对的。
      */
     static void drain(final Context ctx) {
-        if (ctx == null) return;
-        if (!draining.compareAndSet(false, true)) return;   // 已经在扫了，直接返回
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    if (!hasAllFiles()) {
-                        Log.a(T + "no MANAGE_EXTERNAL_STORAGE, skip drain");
-                        return;
-                    }
-                    java.io.File dir = pendingDir();
-                    if (dir == null || !dir.isDirectory()) return;
-                    java.io.File[] files = dir.listFiles();
-                    if (files == null) return;
-                    int done = 0;
-                    for (java.io.File f : files) {
-                        if (done >= 5) break;                 // 一轮最多 5 条
-                        if (f == null || !f.isFile()) continue;
-                        String name = f.getName();
-                        if (!name.endsWith(".silk")) continue;
-                        long size = f.length();
-                        if (size <= 0 || size > VoiceExport.MAX_INPUT) continue;
-                        if (handleFile(ctx, f, name)) done++;
-                    }
-                    if (done > 0) Log.a(T + "converted " + done);
-                } catch (Throwable t) {
-                    Log.a(T + "drain failed: " + t.getClass().getSimpleName());
-                } finally {
-                    draining.set(false);
+        drain(ctx, null);
+    }
+
+    /**
+     * v1.7.32：带完成回调的 drain。JobService 必须等这一轮真正结束再 jobFinished，
+     * 否则系统可以立刻回收进程，后台线程的转码就断在半路。
+     */
+    static void drain(final Context ctx, final Runnable done) {
+        if (ctx == null) { if (done != null) done.run(); return; }
+        lastAt = System.currentTimeMillis();
+        if (!draining.compareAndSet(false, true)) {
+            if (done != null) {
+                boolean runNow;
+                synchronized (DRAIN_WAITERS) {
+                    runNow = !draining.get();
+                    if (!runNow) DRAIN_WAITERS.add(done);
                 }
+                if (runNow) done.run();
             }
-        }, "workdir").start();
+            return;
+        }
+        try {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (!hasAllFiles(ctx)) {
+                            // 没权限时以前是静默 return：微信把文件推进来了，乐信什么都不做、
+                            // 也不告诉用户，看起来就是"导出功能坏了"。现在给一次可见通知（同进程只发一次）。
+                            Log.a(T + "no storage permission, skip drain");
+                            // API 29 没有「所有文件访问」这个设置页（通知点了也无处可去），只记录。
+                            if (android.os.Build.VERSION.SDK_INT >= 30) Notice.askAllFiles(ctx);
+                            return;
+                        }
+                        java.io.File dir = pendingDir();
+                        if (dir == null || !dir.isDirectory()) return;
+                        java.io.File[] files = dir.listFiles();
+                        if (files == null) return;
+                        int doneCount = 0;
+                        for (java.io.File f : files) {
+                            if (doneCount >= 5) break;                 // 一轮最多 5 条
+                            if (f == null || !f.isFile()) continue;
+                            String name = f.getName();
+                            if (!name.endsWith(".silk")) continue;
+                            long size = f.length();
+                            if (size <= 0 || size > VoiceExport.MAX_INPUT) continue;
+                            if (handleFile(ctx, f, name)) doneCount++;
+                        }
+                        if (doneCount > 0) {
+                            lastAt = System.currentTimeMillis();
+                            Log.a(T + "converted " + doneCount);
+                        }
+                    } catch (Throwable t) {
+                        Log.a(T + "drain failed: " + t.getClass().getSimpleName());
+                    } finally {
+                        finishDrain(done);
+                    }
+                }
+            }, "workdir").start();
+        } catch (Throwable t) {
+            Log.a(T + "drain start failed: " + t.getClass().getSimpleName());
+            finishDrain(done);
+        }
+    }
+
+    private static void finishDrain(Runnable extra) {
+        java.util.ArrayList<Runnable> waiters;
+        synchronized (DRAIN_WAITERS) {
+            draining.set(false);
+            waiters = new java.util.ArrayList<>(DRAIN_WAITERS);
+            DRAIN_WAITERS.clear();
+        }
+        if (extra != null) waiters.add(extra);
+        for (Runnable r : waiters) {
+            try { r.run(); } catch (Throwable ignored) { }
+        }
     }
 
     /** 待转换目录（公共 Downloads 下）。 */
@@ -119,10 +190,79 @@ final class WorkDirWatcher {
     }
 
     /** 是否已拿到「所有文件访问」权限（Android 11+ 才有这个概念）。 */
-    static boolean hasAllFiles() {
+    /** JobScheduler 任务 id（信箱兜底扫描）。 */
+    private static final int JOB = 0x4C4A;
+
+    /**
+     * 周期兜底扫描（v1.7.27）。
+     *
+     * 为什么需要：常驻前台服务现在会空闲自停（省电），Android 15 起开机也不再拉 dataSync 服务，
+     * 而微信往信箱写文件是 MediaStore 插入 —— **不会拉起模块进程**。
+     * 于是"自停之后 / 开机之后"没人看目录，文件能躺半小时。
+     * JobScheduler 不属于前台服务，不受 6 小时配额与 35+ 开机限制，周期最短 15 分钟，
+     * 用它做"最后一道有人看一眼"的保底，比常驻通知省电得多。
+     */
+    static void schedule(Context ctx) {
         try {
-            if (android.os.Build.VERSION.SDK_INT < 30) return true;
-            return android.os.Environment.isExternalStorageManager();
+            android.app.job.JobScheduler js = (android.app.job.JobScheduler)
+                    ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (js == null) return;
+            // v1.7.32：已有同 id 任务时不要 cancel 重排。每次进程启动/设置页 onResume
+            // 都 cancel+schedule 会把 15 分钟周期不断归零，兜底扫描可能长期不触发。
+            try {
+                for (android.app.job.JobInfo ji : js.getAllPendingJobs()) {
+                    if (ji != null && ji.getId() == JOB) return;
+                }
+            } catch (Throwable ignored) {
+                // 个别 ROM 不支持枚举：退回 cancel+schedule
+                js.cancel(JOB);
+            }
+            js.schedule(new android.app.job.JobInfo.Builder(JOB,
+                    new android.content.ComponentName(ctx, WatchJob.class))
+                    .setPeriodic(15L * 60_000L)
+                    .setPersisted(true)       // v1.7.31：重启后系统自动重排（BootReceiver 仍会补一次）
+                    .setRequiredNetworkType(android.app.job.JobInfo.NETWORK_TYPE_NONE)
+                    .build());
+        } catch (Throwable t) {
+            Log.a(T + "job schedule failed: " + t.getClass().getSimpleName());
+        }
+    }
+
+    /** 最近一次有活的时刻（常驻服务空闲自停用）。 */
+    static long lastAt() {
+        return lastAt;
+    }
+
+    /**
+     * 这台机器上监听能不能真的工作：没「所有文件访问」权限时，待转换目录读不到，
+     * 常驻服务挂再久也没用 —— 这种情况应当尽快自停，而不是一直占着前台通知。
+     */
+    static boolean canWork(Context ctx) {
+        try {
+            if (!hasAllFiles(ctx)) return false;
+            java.io.File dir = pendingDir();
+            return dir != null && dir.isDirectory();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * 能不能直接读公共 Download（v1.7.27 修正）。
+     *
+     * 以前写的是 `SDK < 30 → true`：Android 9/10 上直接返回"有权限"，
+     * 结果是 drain 一路走下去、listFiles 拿到 null、静默结束 —— 用户看到的是"什么都没发生"。
+     * 三档分开：≤28 看 WRITE_EXTERNAL_STORAGE（本项目以前从未运行时申请），
+     * 29 分区存储强制生效、没有 all-files 开关，30+ 看 isExternalStorageManager。
+     */
+    static boolean hasAllFiles(Context ctx) {
+        try {
+            int sdk = android.os.Build.VERSION.SDK_INT;
+            if (sdk >= 30) return android.os.Environment.isExternalStorageManager();
+            if (sdk == 29) return false;
+            return ctx != null && ctx.checkSelfPermission(
+                    "android.permission.WRITE_EXTERNAL_STORAGE")
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
         } catch (Throwable t) {
             return false;
         }

@@ -28,6 +28,7 @@ final class ScanUnlock {
     private static final int[] SCENE = {4, 34, 37};
 
     static void install() {
+        if (Once.done("scan", Features.epoch())) return;
         Class<?> owner = Anchors.cls(Anchors.QR_SCAN);
         if (owner == null) {
             Status.set("解除扫码限制", false);
@@ -64,6 +65,7 @@ final class ScanUnlock {
                     }
                 }
             });
+            Once.mark("scan", Features.epoch());
             Status.set("解除扫码限制", true);
             Status.note("解除扫码限制", "相册/长按图片识别按相机场景处理");
             Log.d(T + "armed -> " + owner.getName() + "#" + target.getName() + " (" + paramCount(target) + " 参)");

@@ -6,6 +6,7 @@
 
 | 版本 | 发布日期 | 文件 | 大小 | sha256 |
 | --- | --- | --- | --- | --- |
+| **v1.7.32（微信 8.0.81 适配 · 跨进程同步与 Android 15–17 修复）** | 2026-12-31 | `dist/lexin.apk` | 1,931,548 B | `bf7ad990af9df1de04a0f79647e3c02f4f64246cc076d68cd655c652ba95f15c` |
 | **v1.7.22（免 root 自审轮：修 10 个不落到真机的问题）** | 2026-11-17 | `dist/lexin-1.7.22.apk` | 1,898,780 B | `08f93877098d34e783e3874b226bff01c5a3ba2bef56e01b5d3d1f0e32bb4c2f` |
 | **v1.7.21（免 root 框架 LSPatch/NPatch 代码级适配）** | 2026-11-17 | `dist/lexin-1.7.21.apk` | 1,898,780 B | `ee9cc6b8ac9175d2a7b118cd442218bf481445d544af8e8db16982ca000403fa` |
 | **v1.7.20（全息透明 · 整窗 alpha + FLAG_SHOW_WALLPAPER）** | 2026-11-17 | `dist/lexin-1.7.20.apk` | 1,882,396 B | `5647a65752f7dfbdfe77e22733de97b629f960d8eec8c6512fa051d1bdc764b9` |

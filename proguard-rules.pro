@@ -18,6 +18,9 @@
 # （verify_apk 报「组件类不在 dex 里」就是这一条）。
 -keep class io.github.lex0m.lexin.LexinApp { *; }
 -keep class io.github.lex0m.lexin.WorkService { *; }
+# v1.7.27 信箱兜底扫描：由 JobScheduler 按 ComponentName 反射实例化，代码里没有直接引用，
+# 不 keep 就会被 R8 裁掉（verify_apk 会报「组件类不在 dex 里」）。
+-keep class io.github.lex0m.lexin.WatchJob { *; }
 -keep class io.github.lex0m.lexin.BootReceiver { *; }
 # v1.7.11 无界面诊断导出：只被 manifest 引用，R8 会整类裁掉（同 ConvertActivity 那次）
 -keep class io.github.lex0m.lexin.DiagActivity { *; }

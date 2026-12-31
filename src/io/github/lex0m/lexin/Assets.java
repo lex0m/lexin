@@ -51,7 +51,7 @@ final class Assets {
 
     private static final String T = "svc-assets: ";
     private static final String ROOT = "theme/";
-    private static final String MODULE_PKG = "io.github.lex0m.lexin";
+    private static final String MODULE_PKG = Veil.PKG;
 
     /**
      * 模块 APK 的"身份证"。
@@ -90,6 +90,8 @@ final class Assets {
     private static volatile ZipFile zip;
     /** 是否已做过一次完整探测。失败也置位（{@link #lastProbeAt} 节流后会重试）。 */
     private static volatile boolean probed;
+    /** 当前 {@link #apkPath} 是否已经通过「是不是我们的包」校验（v1.7.27）。 */
+    private static volatile boolean verified;
     private static volatile long lastProbeAt;
     private static volatile Boolean themeOk;
     /** 当前来源是否"与进程里跑的 dex 同源"（同源就不用校验版本）。 */
@@ -107,11 +109,17 @@ final class Assets {
         if (modulePath == null || modulePath.isEmpty()) return;
         apkPath = modulePath;
         apkBytes = null;
-        source = "框架（initZygote）";
+        source = "框架（initZygote，待验身）";
         sameGeneration = true;
         versionChecked = false;
-        probed = true;
-        Log.d(T + "module path from framework: " + modulePath);
+        // ★ v1.7.27：以前这里直接 probed=true，于是 probe() 里"验明正身"那段成了死代码 ——
+        //   某些 fork（以及个别 LSPatch 分支）给的是**宿主** APK 路径，我们就会把微信的
+        //   assets 当成模块资源读（锚点表读空 + Veil 把几万个宿主类当成自己的类名收进集合）。
+        //   现在只记路径，第一次真要用资源时再走 probe() 校验。
+        verified = false;
+        probed = false;
+        lastProbeAt = 0L;
+        Log.d(T + "module path from framework (unverified): " + modulePath);
     }
 
     // ── 探测 ────────────────────────────────────────────────────────────────
@@ -135,7 +143,7 @@ final class Assets {
     }
 
     private static boolean hasSource() {
-        return apkBytes != null || (apkPath != null && !apkPath.isEmpty());
+        return apkBytes != null || (verified && apkPath != null && !apkPath.isEmpty());
     }
 
     private static void probe() {
@@ -194,6 +202,7 @@ final class Assets {
 
     private static void adopt(String path, String why, boolean sameGen) {
         apkPath = path;
+        verified = true;
         apkBytes = null;
         blobEntries = null;
         zip = null;
@@ -207,6 +216,7 @@ final class Assets {
     private static void adopt(byte[] bytes, String why) {
         apkBytes = bytes;
         apkPath = null;
+        verified = true;
         blobEntries = null;
         zip = null;
         source = why;
@@ -654,6 +664,7 @@ final class Assets {
 
     /** 环境变了（换 loader / 换框架）允许重新探测一次。 */
     static void resetProbe() {
+        verified = false;
         synchronized (Assets.class) {
             if (!hasSource() || "PackageManager（已安装模块）".equals(source)) {
                 // 只有"没找到"或"用的安装版兜底"才值得重探；框架给的路径继续用

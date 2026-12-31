@@ -43,5 +43,50 @@ final class Notice {
         }
     }
 
+    private static volatile boolean askedAllFiles = false;
+
+    /**
+     * 「所有文件访问」没授权时提示一次（v1.7.27）。
+     *
+     * 为什么用通知而不是 Toast：这一步发生在后台（微信写完信箱、模块被 ContentObserver 唤起），
+     * Android 12+ 的后台 Toast 基本都会被丢掉；通知栏是唯一用户真能看到的。
+     */
+    static synchronized void askAllFiles(Context ctx) {
+        if (askedAllFiles || ctx == null) return;
+        try {
+            NotificationManager nm = (NotificationManager)
+                    ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel ch = new NotificationChannel(CH, "乐信导出",
+                        NotificationManager.IMPORTANCE_DEFAULT);
+                nm.createNotificationChannel(ch);
+            }
+            android.content.Intent i = new android.content.Intent(
+                    android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    android.net.Uri.parse("package:" + ctx.getPackageName()));
+            if (i.resolveActivity(ctx.getPackageManager()) == null) {
+                // 个别 ROM 没有按包授权页：退回总开关页
+                i = new android.content.Intent(
+                        android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+            }
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
+                    ctx, 0x4C49, i, android.app.PendingIntent.FLAG_IMMUTABLE);
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                    ? new Notification.Builder(ctx, CH)
+                    : new Notification.Builder(ctx);
+            b.setContentTitle("语音导出需要「所有文件访问」")
+                    .setContentText("微信写进来的待转换文件读不到，点这里去授权")
+                    .setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setContentIntent(pi)
+                    .setAutoCancel(true);
+            nm.notify(0x4C49, b.build());
+            askedAllFiles = true;
+        } catch (Throwable ignored) {
+            // 提示发不出去不影响任何功能
+        }
+    }
+
     private Notice() {}
 }

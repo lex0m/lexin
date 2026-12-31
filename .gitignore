@@ -16,7 +16,6 @@ mapping.txt
 dump*/
 *-tree.txt
 chat-tree*.txt
-obf-dict.txt
 
 # 内部工作文档与工具（含本机路径、开发复盘、框架探测脚本，不对外）
 .old_prefs.xml

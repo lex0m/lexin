@@ -3,52 +3,53 @@ package io.github.lex0m.lexin;
 import android.content.Context;
 import android.os.Build;
 
-/**
- * 环境兼容层（v1.7.9，v1.7.22 免 root 自审轮修正框架判定）。
- *
- * 借鉴 wcx `VersionCompat` 与 WeKit `@Feature` 隔离的两条原则：
- *   ① **不按版本号写 if-else 分支** —— 版本号只用于"告知与诊断"；
- *      能不能用取决于"类/特征能否解析"，那由 {@link Anchors} / {@link DexFind} 回答。
- *   ② 兼容性结论要给用户**一句人话**（未适配 X/Y 项 → 三档），
- *      而不是让人盯着一排红条自己猜"是不是整个模块坏了"。
- *
- * 这里只收"环境事实"，不做判断。判断在 {@link SettingsPanel#compatNote(android.app.Activity)}。
- *
- * <h3>v1.7.22 修的两件事</h3>
- * <ol>
- *   <li><b>"同 loader ⇒ 内嵌"这条判据在 LSPatch/NPatch 下是错的</b>：Vector 用
- *       {@code org.matrix.vector.impl.utils.VectorModuleClassLoader}（内部再套
- *       {@code ByteBufferDexClassLoader}）加载模块，宿主与模块**永远不是同一个 loader**。
- *       上一版只要 {@code detectInjected()} 拿不到宿主 APK（早期调用 / app 还没 set），
- *       就会把免 root 误判成「LSPosed/Xposed」并把错值缓存死。现在：判不出来就报"未就绪"、
- *       **不进缓存**，等 app 就绪再判。</li>
- *   <li><b>补丁包的默认命名</b>（{@code *-lspatched.apk} / {@code *-npatched.apk}）是零成本指纹，
- *       先看文件名，再决定要不要打开 300MB 的宿主 APK 读中央目录。</li>
- * </ol>
- */
+/** 环境诊断层。APK 注入标记可识别内嵌形态；loader 关系不能证明 Root/框架品牌。 */
 final class Compat {
 
     private static final String T = "svc-compat: ";
 
     /** 声明支持的系统下限（minSdk），与 AndroidManifest 一致。 */
     static final int SDK_MIN = 28;
-    /** 真机验证过的系统上限：Android 15。更高版本"未验证"，不是"不支持"。 */
-    static final int SDK_TESTED = 35;
+    /**
+     * 已收集到真机/诊断样本的系统范围（v1.7.31）：Android 9（28）~ Android 17（37）。
+     * 诊断样本覆盖 Android 12（realme ColorOS）与 Android 17（vivo），并非每个中间版本都测过。
+     */
+    static final int SDK_TESTED = 37;
 
     static final String FW_LSPATCH = "LSPatch/内嵌";
     static final String FW_NPATCH = "NPatch/内嵌";
-    static final String FW_EMBED_SAME = "内嵌（同 loader）";
-    static final String FW_LSPOSED = "LSPosed/Xposed";
+    static final String FW_LSPOSED = "Xposed API（实现未确认）";
     static final String FW_UNKNOWN = "未知";
     static final String FW_NOT_READY = "未就绪";
 
-    private static String cachedRom;
-    private static String cachedFramework;
-    private static String cachedSnapshot;
-    private static Boolean cachedRootless;
+    private static volatile String cachedRom;
+    private static volatile String cachedFramework;
+    private static volatile String cachedSnapshot;
+    private static volatile Boolean cachedRootless;
 
     static int sdk() {
         return Build.VERSION.SDK_INT;
+    }
+
+    /**
+     * 当前进程是不是 64 位（v1.7.27）。
+     *
+     * 为什么要有这一条：`lib/` 只带 arm64 的 `libdexkit.so` / `liblexinaudio.so`。
+     * 64 位设备上装了 32 位微信（老包、某些渠道包）时，宿主进程是 32 位，
+     * `System.loadLibrary` 必抛 `UnsatisfiedLinkError` —— 以前这个异常被
+     * {@code DexFind} 的静态块吞掉，面板仍显示"自动适配中"，用户等一个永远不会来的结果。
+     * 判定放在这里是因为它比 {@link #sdk()} 只贵一次 native 调用，谁都该用同一份结论。
+     */
+    static boolean is64Bit() {
+        try {
+            return android.os.Process.is64Bit();
+        } catch (Throwable ignored) {
+            try {
+                return Build.SUPPORTED_64_BIT_ABIS != null && Build.SUPPORTED_64_BIT_ABIS.length > 0;
+            } catch (Throwable ignored2) {
+                return false;
+            }
+        }
     }
 
     static boolean atLeast(int n) {
@@ -89,11 +90,20 @@ final class Compat {
             if (!oplus.isEmpty()) return "ColorOS/realme UI";
             if (!miui.isEmpty()) return "MIUI/HyperOS";
             if (!honor.isEmpty()) return "MagicOS";
+            String vivoName = prop("ro.vivo.os.name");
+            String vivoVer = prop("ro.vivo.os.version");
+            if (!vivoName.isEmpty() || !vivoVer.isEmpty()) {
+                return vivoName.isEmpty() ? "OriginOS" : vivoName;
+            }
+            if (!prop("ro.build.version.oneui").isEmpty()) return "One UI";
+            if (!prop("ro.build.version.emui").isEmpty()
+                    || !prop("hw_sc.build.platform.version").isEmpty()) return "HarmonyOS/EMUI";
             String disp = String.valueOf(Build.DISPLAY).toUpperCase();
             String inc = String.valueOf(Build.VERSION.INCREMENTAL).toUpperCase();
             if (disp.contains("COLOROS") || inc.contains("COLOROS")) return "ColorOS";
             if (disp.contains("MIUI") || inc.contains("MIUI")) return "MIUI";
             if (disp.contains("HYPEROS")) return "HyperOS";
+            if (disp.contains("FLYME") || inc.contains("FLYME")) return "Flyme";
             String mf = String.valueOf(Build.MANUFACTURER);
             return mf.isEmpty() ? "未知 ROM" : mf;
         } catch (Throwable t) {
@@ -101,14 +111,7 @@ final class Compat {
         }
     }
 
-    /**
-     * 框架形态：先看**注入产物**，再看 loader。
-     *
-     * 官方接口（LSPatch v1.2 / NPatch v1.1.0）把 native 核与 loader 直接写进宿主 APK：
-     *   LSPatch → assets/lspatch/…（loader.dex / metaloader.dex / so/）
-     *   NPatch  → assets/npatch/loader.bin + libnpatch.so
-     * 补丁包的默认文件名也带着指纹（-lspatched.apk / -npatched.apk），先看名字最省事。
-     */
+    /** 优先检查宿主 base/split 的注入标记；仅暴露 Xposed API 时不猜测实现。 */
     static String framework() {
         String f = cachedFramework;
         if (f != null) return f;
@@ -118,7 +121,7 @@ final class Compat {
     }
 
     private static boolean conclusive(String f) {
-        return f != null && !FW_NOT_READY.equals(f) && !FW_UNKNOWN.equals(f);
+        return f != null && !FW_NOT_READY.equals(f) && !FW_UNKNOWN.equals(f) && !FW_LSPOSED.equals(f);
     }
 
     private static String detectFramework() {
@@ -126,11 +129,9 @@ final class Compat {
         if (injected != null) return injected;
         try {
             ClassLoader xp = de.robv.android.xposed.XposedBridge.class.getClassLoader();
-            ClassLoader self = Compat.class.getClassLoader();
             if (xp == null) return FW_NOT_READY;
-            if (xp == self) return FW_EMBED_SAME;
-            // 模块 loader 与框架不同：常规 LSPosed 形态，或者"宿主 APK 读不到"的免 root。
-            // 后者由 detectInjected 的资产/文件名判据兜住；这里只在 app 已就绪时才敢下结论。
+            // loader 是否同一个都不能区分 LSPosed 与补丁框架（LSPatch/NPatch 两种都有；
+            // 同一 loader 也可能是补丁包），所以只暴露"Xposed API 在、实现未确认"。
             return Features.app == null ? FW_NOT_READY : FW_LSPOSED;
         } catch (Throwable t) {
             // 模块自己的进程（LSPosed 的 SettingsActivity）里没有 Xposed 类，属正常
@@ -139,60 +140,78 @@ final class Compat {
     }
 
     /**
-     * 读宿主 APK 认注入产物。
+     * 宿主 APK 注入标记的扫描结果。
      *
-     * 三级判据（从便宜到贵）：
-     *   ① 文件名后缀 `-lspatched.apk` / `-npatched.apk`（两条线打补丁时的默认输出名）
-     *   ② 中央目录里的 `assets/lspatch/…` / `assets/npatch/…`
-     *   ③ 逐个条目扫前缀（有些打包器不写目录条目）
+     * 为什么要缓存：`framework()` 在 FW_LSPOSED 上不可缓存（那只是"实现未确认"，
+     * 补丁包的标记一旦可读就要改判），于是 {@link #snapshot} / {@link #isRootless}
+     * 每次调用都会重新 {@code new ZipFile(微信 base.apk)} 并遍历中央目录 ——
+     * 微信 8.0.80 的包是 286 MB / 上万个条目，真机冷读约 0.5 s。状态快照是每次推送都重建的，
+     * 放在这里等于把一次几百毫秒的 IO 挂在微信主线程上。
+     * 结论只跟"这份 APK 集合"有关，所以按 base+split 的路径签名缓存，路径不变就不重扫。
      */
+    private static final class Scan {
+        final String key;
+        final String result;
+        Scan(String key, String result) { this.key = key; this.result = result; }
+    }
+
+    private static volatile Scan scanned;
+
+    /** 不把重命名 APK 的文件名当证据；兼容 base/split 分包中的注入资源。 */
     private static String detectInjected() {
         try {
             Context c = Features.app;
             if (c == null) return null;
-            String apk = c.getApplicationInfo().sourceDir;
-            if (apk == null) return null;
-            String lower = apk.toLowerCase();
-            if (lower.contains("lspatched")) return FW_LSPATCH;
-            if (lower.contains("npatched")) return FW_NPATCH;
-            java.util.zip.ZipFile z = null;
-            try {
-                z = new java.util.zip.ZipFile(apk);
-                if (z.getEntry("assets/npatch/loader.bin") != null
-                        || z.getEntry("assets/npatch/libnpatch.so") != null
-                        || z.getEntry("assets/npatch/") != null) return FW_NPATCH;
-                if (z.getEntry("assets/lspatch/loader.dex") != null
-                        || z.getEntry("assets/lspatch/metaloader.dex") != null
-                        || z.getEntry("assets/lspatch/config.json") != null
-                        || z.getEntry("assets/lspatch/") != null) return FW_LSPATCH;
-                // 目录条目有时不写成 entry：兜底扫一遍前缀
-                java.util.Enumeration<? extends java.util.zip.ZipEntry> en = z.entries();
-                while (en.hasMoreElements()) {
-                    String n = en.nextElement().getName();
-                    if (n.startsWith("assets/npatch/")) return FW_NPATCH;
-                    if (n.startsWith("assets/lspatch/")) return FW_LSPATCH;
-                }
-            } finally {
-                if (z != null) try { z.close(); } catch (Throwable ignored) { }
-            }
+            android.content.pm.ApplicationInfo ai = c.getApplicationInfo();
+            String key = apkKey(ai);
+            Scan done = scanned;
+            if (done != null && done.key.equals(key)) return done.result;
+            String found = scanInjected(ai);
+            scanned = new Scan(key, found);
+            return found;
         } catch (Throwable ignored) {
-            // 宿主 APK 读不到（SELinux 等）就退回 loader 判定
+            // 无法确认时仅报告 Xposed API，不猜测 Root 方式。
+            return null;
+        }
+    }
+
+    private static String apkKey(android.content.pm.ApplicationInfo ai) {
+        StringBuilder sb = new StringBuilder();
+        if (ai.sourceDir != null) sb.append(ai.sourceDir);
+        if (ai.splitSourceDirs != null) {
+            for (String path : ai.splitSourceDirs) sb.append('|').append(path);
+        }
+        return sb.toString();
+    }
+
+    /** 逐个打开 base/split 找注入资源；单个包读不到不影响其它包。 */
+    private static String scanInjected(android.content.pm.ApplicationInfo ai) {
+        java.util.List<String> paths = new java.util.ArrayList<>();
+        if (ai.sourceDir != null) paths.add(ai.sourceDir);
+        if (ai.splitSourceDirs != null) java.util.Collections.addAll(paths, ai.splitSourceDirs);
+        for (String path : paths) {
+            if (path == null) continue;
+            try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(path)) {
+                java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = zip.entries();
+                while (entries.hasMoreElements()) {
+                    String name = entries.nextElement().getName();
+                    if (name.startsWith("assets/npatch/")) return FW_NPATCH;
+                    if (name.startsWith("assets/lspatch/")) return FW_LSPATCH;
+                }
+            } catch (Throwable ignored) {
+                // 单一路径不可读不能阻止检查 split；文件名不作为注入证据。
+            }
         }
         return null;
     }
 
-    /**
-     * 是否"免 root 内嵌框架"（模块 dex 跑在宿主进程里，没有独立模块 App/进程）。
-     *
-     * 这不是诊断标签，是**能力开关**：这类环境里模块没有自己的 Application、ContentProvider、
-     * native 库和桌面图标，凡是以"模块进程存在"为前提的链路都必须降级而不是静默失败。
-     */
+    /** 已确认的内嵌形态，仅作诊断；不代表设备没 Root，也不代表独立模块不存在。 */
     static boolean isRootless() {
         Boolean r = cachedRootless;
         if (r != null) return r;
         String f = framework();
         if (!conclusive(f)) return false;           // 还没判出来：先按常规形态走，别提前降级
-        r = f.startsWith("LSPatch") || f.startsWith("NPatch") || f.startsWith("内嵌");
+        r = FW_LSPATCH.equals(f) || FW_NPATCH.equals(f);
         cachedRootless = r;
         return r;
     }
@@ -211,21 +230,34 @@ final class Compat {
             if (c == null) return true;             // 还没就绪：先按常规形态走
             Assets.SELF_QUERY.set(Boolean.TRUE);
             try {
-                c.getPackageManager().getApplicationInfo("io.github.lex0m.lexin", 0);
+                c.getPackageManager().getApplicationInfo(Veil.PKG, 0);
                 return true;
             } finally {
                 Assets.SELF_QUERY.remove();
             }
         } catch (Throwable t) {
+            // v1.7.31：微信按包可见性查不到模块包，但 forceQueryable 的 provider 仍然可见 ——
+            // 用它探活，避免在面板里误报"模块 App 未装在本用户"。
+            try {
+                Context c = Features.app;
+                if (c != null) {
+                    android.os.Bundle b = c.getContentResolver().call(
+                            android.net.Uri.parse("content://io.github.lex0m.lexin.bg/all"),
+                            "ping", null, null);
+                    if (b != null && b.getBoolean("ok", false)) return true;
+                }
+            } catch (Throwable ignored) {
+                // provider 也不可见：多半是免 root 内嵌形态
+            }
             return false;
         }
     }
 
-    /** 免 root 下明确不可用的能力（面板/提示用，避免用户以为模块坏了）。 */
+    /** 内嵌形态的能力前置条件；不是依 Root 名称强制禁用。 */
     static String rootlessLimits() {
         if (!isRootless()) return null;
-        return "该框架没有独立模块进程：语音导出转码、独立设置页与内置转码库不可用；"
-                + "主题素材改从宿主 assets 里的模块包读，配置落在微信 prefs";
+        return "内嵌框架：转码及独立设置页依赖另行安装的模块 App；仅内嵌 dex 不提供这些组件。"
+                + "资源与配置按当前可用来源降级，不依据 Root 名称断言能力";
     }
 
     /** 一行环境快照，写进 status 头 / 面板诊断行。 */
@@ -244,14 +276,14 @@ final class Compat {
             // 版本读不到就不写
         }
         s = sb.toString();
-        if (conclusive(f)) cachedSnapshot = s;      // "未就绪"的快照不缓存（换来的是一行错的 os=）
+        if (conclusive(f) && !WxVersion.name().isEmpty() && WxVersion.longCode() > 0) cachedSnapshot = s;
         Log.d(T + s);
         return s;
     }
 
     /**
-     * 系统版本是否在"已验证"区间内。
-     * 低于 SDK_MIN 装不上（minSdk 拦），高于 SDK_TESTED 只是没验过。
+     * 当前系统版本是否有历史真机验证记录。
+     * SDK_MIN 是安装下限，不等于所有 SDK_MIN~SDK_TESTED 均已验证。
      */
     static boolean sdkVerified() {
         return sdk() >= SDK_MIN && sdk() <= SDK_TESTED;
@@ -268,12 +300,18 @@ final class Compat {
         }
     }
 
-    /** 环境变了（换 ROM/换框架不用重启，但换了宿主版本要重算快照）。 */
+    /**
+     * 环境变了（换 ROM/换框架不用重启，但换了宿主版本要重算快照）。
+     *
+     * 注入标记的扫描结果也一起作废：调用方说"环境变了"的时候，同一个路径上的 APK
+     * 可能已经被重新打过补丁（同路径换内容），只按路径签名缓存会一直用旧结论。
+     */
     static void invalidate() {
         cachedSnapshot = null;
         cachedRom = null;
         cachedFramework = null;
         cachedRootless = null;
+        scanned = null;
     }
 
     private Compat() {}

@@ -102,11 +102,14 @@ SLOTS = {
     "sns_db": {
         "pkg": "",
         "simple": r"^[a-z0-9]{1,4}$",
-        "method": "A(java.lang.String,java.lang.String):boolean",
+        # v1.7.31：方法名按版本变（8.0.80 = A，8.0.81 = B），按签名匹配；
+        # 类本身由种子/扫描确定。
+        "method": "*(java.lang.String,java.lang.String):boolean",
         # t93.l = 8.0.80 上带 EnMicroMsg.db / DROP TABLE 的那个 WCDB 包装（sns_db2 也命中它）。
+        # md3.l = 8.0.81(3240) 的同类包装（B / I）。
         # 光靠 method 指纹会挑到 ae.s —— 它同样声明了 A(String,String):boolean，但运行时
         # Class.forName 加载不到（日志实证 unresolved sns_db），种子优先指到能用的那个。
-        "seed": ["t93.l", "ae.s"],
+        "seed": ["t93.l", "ae.s", "md3.l"],
         "multi": True,
         "scan": True,
         "note": "一个版本里可能同时存在多个库对象，全挂上",
@@ -114,7 +117,8 @@ SLOTS = {
     "sns_db2": {
         "pkg": "",
         "simple": r"^[a-z0-9]{1,4}$",
-        "method": "H(java.lang.String,java.lang.String,java.lang.Object[]):boolean",
+        "method": "*(java.lang.String,java.lang.String,java.lang.Object[]):boolean",
+        "seed": ["t93.l", "md3.l"],
         "multi": True,
         "scan": False,
         "note": "与 sns_db 同一批类，靠种子/表定位",
@@ -383,11 +387,22 @@ SLOTS = {
         "scan": False,
         "note": "sysmsg 分派（ClientCheck* 探测）：8.0.80 = w41.u#j7",
     },
+    # ④ 8.0.80 补丁 dex 里额外的检测入口：Tinker 补丁状态/热修复检测
+    #    8.0.80 = sn0.n#a/b/c；8.0.81 = ap0.n#a/b/c。按方法体字符串定位类，再把
+    #    同类的 a/b/c 三个 void 方法全部写进表（FeatureStubs.extraChecks 全挂）。
+    "stealth_extra": {
+        "pkg": "",
+        "simple": r"^.+$",
+        "strings": ["Tinker instance in core is not initialized."],
+        "methods": ["a", "b", "c"],
+        "scan": False,
+        "note": "8.0.80 补丁 dex 额外检测入口（Tinker/HotPatch）",
+    },
 }
 
 # 版本名 -> versionCode（写进表里，运行时用来对齐「装的是哪一版」）
 EXPECT_CODE = {
-    "8.0.80": 3220, "8.0.79": 3200, "8.0.78": 3180, "8.0.77": 3160,
+    "8.0.81": 3240, "8.0.80": 3220, "8.0.79": 3200, "8.0.78": 3180, "8.0.77": 3160,
     "8.0.76": 3140, "8.0.74": 3120, "8.0.72": 3100,
     "8.0.71": 3080, "8.0.70": 3060, "8.0.60": 2900, "8.0.56": 2800,
 }
@@ -743,6 +758,22 @@ def resolve(index, rule):
     hits.sort(key=lambda s: (len(s), s))
     if rule.get("strings"):
         # 靠方法内字符串常量定位的是"特征命中"，可信，不算猜测
+        if rule.get("methods") and hits:
+            # 一个类里有多个需要一起挂的方法（如 stealth_extra 的 a/b/c）
+            out = []
+            wanted_methods = rule.get("methods", [])
+            for cls in hits:
+                _sup, methods, _fields = index.classes[cls]
+                names = [m[0] for m in methods]
+                picked = 0
+                for mn in wanted_methods:
+                    if mn in names:
+                        out.append("%s#%s" % (cls, mn))
+                        picked += 1
+                if picked:
+                    break      # 只取第一个同时具备这些方法的类
+            if out:
+                return out, "strings"
         if rule.get("emitMethod") and hits:
             cls = hits[0]
             _sup, methods, _fields = index.classes[cls]

@@ -45,12 +45,52 @@ final class VoiceSend {
     private VoiceSend() {
     }
 
+    /**
+     * 运行期能力门禁（v1.7.27）。
+     *
+     * 为什么必须有：本类里的类名/方法名是按 **微信 8.0.78（3180）** 写死的
+     * （pv.p0#ej、v61.d1#h/u、v61.v0#dj、yl.y0#b），而从 8.0.80 起这些类里
+     * 有的只剩构造函数（ForwardPlus 自己的注释就写着这一点）。没有门禁时，
+     * 用户在 8.0.80 上点"转发语音"会走到一半才失败，弹出"语音发送失败（详见日志）"，
+     * 看起来像功能坏了；实际是**这一版微信没有这套坐标**。
+     *
+     * 这里不猜版本号，直接按形状探：需要的类在不在、关键方法的参数个数/返回类型对不对。
+     * 探不到就明确降级到"导出原文件"，那条路不依赖内部类名。
+     */
+    static boolean supported() {
+        try {
+            if (Features.loader == null) return false;
+            Class.forName(C_GET_PATH, false, Features.loader);
+            Class<?> name = Class.forName(C_NAME, false, Features.loader);
+            Class.forName(C_SVC_GET, false, Features.loader);
+            Class<?> svc = Class.forName(C_SVC, false, Features.loader);
+            boolean named = false, set = false, sent = false;
+            for (Method m : name.getDeclaredMethods()) {
+                if (m.getName().equals(M_NAME) && m.getParameterCount() == 2
+                        && m.getReturnType() == String.class) named = true;
+                if (m.getName().equals(M_SET) && m.getParameterCount() == 4) set = true;
+            }
+            for (Method m : svc.getDeclaredMethods()) {
+                if (m.getName().equals(M_SVC_SEND) && m.getParameterCount() == 1) sent = true;
+            }
+            return named && set && sent;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /** 对外入口：把一条语音消息转发到指定会话（会话由微信的选人界面给出）。 */
     static void forward(final Object msg, final String talker, final Runnable onFail) {
         new Handler(Looper.getMainLooper()).post(new Runnable() {
             @Override
             public void run() {
                 try {
+                    if (!supported()) {
+                        Log.d(T + "host " + WxVersion.label() + " lacks voice-send coords, fallback");
+                        ForwardPlus.toastPublic("当前微信版本不支持语音直发，已改为导出原文件");
+                        if (onFail != null) onFail.run();
+                        return;
+                    }
                     String src = amrPath(msg, talker);
                     if (src == null || !new File(src).isFile()) {
                         Log.d(T + "拿不到语音文件路径 src=" + src);

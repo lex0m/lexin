@@ -50,11 +50,17 @@ final class Holo {
     private static final int MIN_ALPHA = 40;
     private static final int MAX_ALPHA = 100;
 
-    /** 我们动过属性的窗口。关开关时按这份记录还原，不猜原值。 */
-    private static final Map<Window, Boolean> touched =
-            Collections.synchronizedMap(new WeakHashMap<Window, Boolean>());
+    /** 记录每个受管窗口已应用的不透明度；相同设置不重复触发窗口更新。 */
+    /** 每个窗口被改动前的原始状态：关闭全息时逐项恢复（不能硬写成浅灰）。 */
+    private static final class St {
+        int pct;
+        android.graphics.drawable.Drawable bg;
+        int format;
+    }
 
-    private static volatile int lastPercent = -1;
+    private static final Map<Window, St> touched =
+            Collections.synchronizedMap(new WeakHashMap<Window, St>());
+
 
     private Holo() { }
 
@@ -79,7 +85,7 @@ final class Holo {
 
     static void install() {
         int n = 0;
-        // onCreate(before)：窗口还没 attach，改 format 最可靠（attach 之后再改要重建 surface）
+        // onCreate(after)：窗口正式显示前尝试应用全息属性。
         try {
             XposedBridge.hookAllMethods(Activity.class, "onCreate", new XC_MethodHook() {
                 @Override
@@ -98,7 +104,7 @@ final class Holo {
         } catch (Throwable ignored) {
             // 没有这个重载就跳过
         }
-        // onResume(after)：微信自己（或它的主题引擎）改过属性时再压回去
+        // onResume(after)：重查开关和档位；同一档位不反复写窗口。
         try {
             XposedBridge.hookAllMethods(Activity.class, "onResume", new XC_MethodHook() {
                 @Override
@@ -208,33 +214,56 @@ final class Holo {
         }
     }
 
+    /** 面板改完档位后立即刷新当前窗口（{@link Hot} 用）。 */
+    static void refresh(Window w) {
+        apply(w);
+    }
+
     private static void apply(Window w) {
         try {
             if (w == null) return;
             boolean want = on();
 
             if (!want) {
-                if (touched.remove(w) == null) return;      // 没动过就别动
+                St st = touched.remove(w);
+                if (st == null) return;      // 没动过就别动
                 WindowManager.LayoutParams lp0 = w.getAttributes();
                 if (lp0 != null) {
                     lp0.flags &= ~WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER;
                     lp0.alpha = 1f;
+                    lp0.format = st.format;
                     w.setAttributes(lp0);
                 }
-                w.setBackgroundDrawable(new ColorDrawable(0xFFEDEDED));
+                try { w.setBackgroundDrawable(st.bg); } catch (Throwable ignored) { }
                 Log.d(T + "restored");
                 return;
             }
 
-            // ★ 每个窗口只压一次。反复 setAttributes 会反复重建 Surface，真机表现就是
-            //   「内容叠三层 / 竖向条纹」的重影（11:28 那张）。窗口属性本来就是一次性的。
-            if (touched.containsKey(w)) return;
+            // ★ 每个窗口只在启用时设置格式；换档只更新 alpha。
+            // 历史真机记录：频繁改窗口属性会导致重影，不能每次 onResume 都重设。
 
             int pct = percent();
             float wantAlpha = Math.max(0.01f, Math.min(1f, pct / 100f));
+            St previous = touched.get(w);
+            if (previous != null) {
+                if (previous.pct == pct) return;
+                WindowManager.LayoutParams current = w.getAttributes();
+                if (current == null) return;
+                if (Float.compare(current.alpha, wantAlpha) != 0) {
+                    current.alpha = wantAlpha;
+                    w.setAttributes(current);
+                }
+                previous.pct = pct;
+                return;
+            }
 
             WindowManager.LayoutParams lp = w.getAttributes();
             if (lp == null) return;
+            St st = new St();
+            st.pct = pct;
+            try { st.bg = w.getDecorView() == null ? null : w.getDecorView().getBackground(); }
+            catch (Throwable ignored) { st.bg = null; }
+            st.format = lp.format;
             // ① 半透明 Surface：不改它，alpha 只是一个被忽略的数字
             lp.format = PixelFormat.TRANSLUCENT;
             lp.alpha = wantAlpha;
@@ -245,7 +274,7 @@ final class Holo {
             w.setAttributes(lp);
             // ③ 窗口自身那层底让开，否则清掉 View 背景后露出的还是窗口底
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            touched.put(w, Boolean.TRUE);
+            touched.put(w, st);
             Log.d(T + "applied alpha=" + pct + "% showWallpaper");
         } catch (Throwable ignored) {
             // 仅外观：任何一步失败都不该影响宿主

@@ -30,9 +30,14 @@ final class Stealth {
     private static final String T = "svc-stealth: ";
 
     /** 模块自己的包名（唯一要在微信眼里"不存在"的东西）。 */
-    private static final String OURS = "io.github.lex0m.lexin";
+    private static final String OURS = Veil.PKG;
 
     static void install() throws Throwable {
+        // 同一代加载器上只装一次：重复 hook 探针会让回调跑两遍（无害但纯增时序特征）
+        if (Once.done("stealth", Features.epoch())) return;
+        // v1.7.24：通用隐蔽面（栈帧 / 线程 / 线程栈全量 / 文件 / prefs 键）先装，
+        // 它拦的是"不管探针怎么换实现都绕不过去"的那几条入口。
+        int v = Veil.install();
         int x = stackCheck();
         // 2026-11-16 补丁 dex 复核：`pv0.u0#a` 不是检测，是微信自己的崩溃回溯安装器
         // （往 libwechatcrash/libwxperf-tkill 装 signal hook）。跳过它只会废掉微信的崩溃上报，
@@ -40,10 +45,13 @@ final class Stealth {
         int m = 0;
         int p = hideOwnPackage();
         int e = tinkerBranch() + extraChecks();
-        int n = x + m + p + e;
+        int veil = Veil.armedCount();
+        if (veil < 0) veil = v;          // 理论上不会走到（Features 里先装 Veil）
+        int n = x + m + p + e + veil;
+        if (n > 0) Once.mark("stealth", Features.epoch());
         Status.armed("环境隐蔽", n);
         Status.note("环境隐蔽", n > 0
-                ? "栈帧自检 " + x + " · Tinker 破坏链 " + e + " · 包名隐藏 " + p
+                ? "栈帧自检 " + x + " · Tinker 破坏链 " + e + " · 包名隐藏 " + p + " · 通用面 " + veil
                 : "当前微信版本未适配");
         Log.d(T + "armed stack=" + x + " matrix=" + m + " pkg=" + p);
     }
@@ -60,7 +68,10 @@ final class Stealth {
     private static int tinkerBranch() {
         int n = 0;
         try {
-            Class<?> j3 = Loaders.load("com.tencent.mm.app.j3");
+            // v1.7.31：类名按版本变（8.0.80=j3，8.0.81=k3），从 xposed_check 锚点拿；
+            // 拿不到才退回旧的固定类名。
+            Class<?> j3 = Anchors.cls(Anchors.XPOSED_CHECK);
+            if (j3 == null) j3 = Loaders.load("com.tencent.mm.app.j3");
             if (j3 == null) return 0;
             for (final Method m : j3.getDeclaredMethods()) {
                 if (!"c".equals(m.getName()) || m.getReturnType() != void.class) continue;
@@ -71,7 +82,7 @@ final class Stealth {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam p) {
                         try {
-                            if (!Prefs.onDefault(Prefs.K_STEALTH)) return;
+                            // v1.7.25：隐蔽是常开项，不受配置控制（面板也不再提供开关）
                             Object t = p.args != null && p.args.length > 0 ? p.args[0] : null;
                             String msg = t instanceof Throwable ? String.valueOf(((Throwable) t).getMessage()) : "";
                             if (msg.contains("pre-verified class")
@@ -123,7 +134,7 @@ final class Stealth {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam p) {
                             try {
-                                if (!Prefs.onDefault(Prefs.K_STEALTH)) return;
+                                // v1.7.25：隐蔽是常开项，不受配置控制（面板也不再提供开关）
                                 Status.hit("环境隐蔽");
                                 p.setResult(null);       // 整个方法体跳过
                             } catch (Throwable ignored) {
@@ -156,7 +167,7 @@ final class Stealth {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam p) {
                             try {
-                                if (!Prefs.onDefault(Prefs.K_STEALTH)) return;
+                                // v1.7.25：隐蔽是常开项，不受配置控制（面板也不再提供开关）
                                 Status.hit("环境隐蔽");     // 微信真的来查了（说明探针存在且被拦）
                                 p.setResult(Boolean.FALSE);
                             } catch (Throwable ignored) {
@@ -188,7 +199,7 @@ final class Stealth {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam p) {
                             try {
-                                if (!Prefs.onDefault(Prefs.K_STEALTH)) return;
+                                // v1.7.25：隐蔽是常开项，不受配置控制（面板也不再提供开关）
                                 p.setResult(null);          // 整个方法体跳过：不装自查
                             } catch (Throwable ignored) {
                                 // 不打扰宿主
@@ -245,7 +256,8 @@ final class Stealth {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam p) {
                     try {
-                        if (!Prefs.onDefault(Prefs.K_STEALTH)) return;
+                        // v1.7.25：隐蔽是常开项，不受配置控制（面板也不再提供开关）
+                        if (Veil.inside()) return;       // 模块自己的查询（面板显示版本号）放行
                         if (p.args == null || p.args.length == 0) return;
                         if (!OURS.equals(p.args[0])) return;
                         // 微信问"乐信装了吗" → 答"没这个包"
@@ -261,14 +273,43 @@ final class Stealth {
         }
 
         try {
+            // v1.7.24：这条最容易被漏 —— 「这个 uid 装了哪些包」是包枚举的另一个入口，
+            // 微信的 ClientCheck 用它拿已装应用列表，只拦 getInstalledPackages 会被绕过。
+            XposedBridge.hookAllMethods(apm, "getPackagesForUid", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    try {
+                        // v1.7.25：隐蔽是常开项，不受配置控制（面板也不再提供开关）
+                        if (Veil.inside()) return;
+                        Object r = p.getResult();
+                        if (!(r instanceof String[])) return;
+                        String[] in = (String[]) r;
+                        boolean hit = false;
+                        for (String s : in) if (OURS.equals(s)) { hit = true; break; }
+                        if (!hit) return;
+                        java.util.List<String> out = new java.util.ArrayList<>(in.length);
+                        for (String s : in) if (!OURS.equals(s)) out.add(s);
+                        p.setResult(out.toArray(new String[0]));
+                    } catch (Throwable ignored) {
+                        // 摘不掉就算了
+                    }
+                }
+            });
+            n++;
+        } catch (Throwable ignored) {
+            // 没有这个方法就跳过
+        }
+
+        try {
             XposedBridge.hookAllMethods(apm, "getApplicationInfo", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam p) {
                     try {
-                        if (!Prefs.onDefault(Prefs.K_STEALTH)) return;
+                        // v1.7.25：隐蔽是常开项，不受配置控制（面板也不再提供开关）
                         // ★ v1.7（C-01 自噬）：本模块自己读 APK 路径时就放行，
                         //   否则隐蔽功能一开，锚点表永远读不到 ⇒ 全功能静默哑。
                         if (Boolean.TRUE.equals(Assets.SELF_QUERY.get())) return;
+                        if (Veil.inside()) return;
                         if (p.args == null || p.args.length == 0) return;
                         if (!OURS.equals(p.args[0])) return;
                         p.setThrowable(new PackageManager.NameNotFoundException(OURS));
@@ -287,7 +328,7 @@ final class Stealth {
     private static void stripPackages(Object result) {
         if (!(result instanceof List)) return;
         try {
-            if (!Prefs.onDefault(Prefs.K_STEALTH)) return;
+            // v1.7.25：隐蔽是常开项，不受配置控制（面板也不再提供开关）
             Iterator<?> it = ((List<?>) result).iterator();
             while (it.hasNext()) {
                 Object o = it.next();
@@ -301,7 +342,7 @@ final class Stealth {
     private static void stripApps(Object result) {
         if (!(result instanceof List)) return;
         try {
-            if (!Prefs.onDefault(Prefs.K_STEALTH)) return;
+            // v1.7.25：隐蔽是常开项，不受配置控制（面板也不再提供开关）
             Iterator<?> it = ((List<?>) result).iterator();
             while (it.hasNext()) {
                 Object o = it.next();

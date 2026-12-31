@@ -43,6 +43,7 @@ final class DbGuard {
                     new java.util.concurrent.ConcurrentHashMap<Long, Boolean>());
 
     static void install() {
+        if (Once.done("dbguard", Features.epoch())) return;
         int n = 0;
         Class<?> db = Loaders.load("com.tencent.wcdb.database.SQLiteDatabase");
         if (db == null) db = Loaders.load("android.database.sqlite.SQLiteDatabase");
@@ -85,6 +86,7 @@ final class DbGuard {
                 // 下一个重载
             }
         }
+        if (n > 0) Once.mark("dbguard", Features.epoch());
         Status.armed("数据库兜底", n);
         Status.note("数据库兜底", n > 0 ? "撤回改写直接吃掉（" + n + " 个重载）"
                 : "当前微信版本未适配");
@@ -122,9 +124,10 @@ final class DbGuard {
         Object tv = values.get(F_TYPE);
         boolean typeRevoke = tv instanceof Number && ((Number) tv).intValue() == TYPE_RECALLED;
         boolean watched = id > 0 && watch.contains(id);
+        // v1.7.32：不再按正文里出现「撤回」二字判定 —— 普通消息正文里出现「撤回」
+        // 也会被当成撤回改写并把 content 摘掉。只认 revokemsg XML 特征、type 常量、已盯 msgId。
         boolean textRevoke = content != null
-                && (content.contains("撤回")
-                || content.toLowerCase(Locale.ROOT).contains("revokemsg"));
+                && content.toLowerCase(Locale.ROOT).contains("revokemsg");
         if (!typeRevoke && !watched && !textRevoke) return;
 
         if (id > 0 && typeRevoke) remember(id);
@@ -132,20 +135,23 @@ final class DbGuard {
         // 不吞整条 update（吞掉会把微信的写库事务挂住，实测会卡死界面），
         // 只把"撤回标记"这几个字段从本次写入里摘掉：update 照常执行，行内容不变。
         boolean selfSend = false;
+        // 不改调用方传入的 ContentValues：复制一份再摘字段，避免别的记录复用同一对象时被连带破坏。
+        ContentValues out = new ContentValues(values);
         if (typeRevoke) {
             Object is = values.get("isSend");
             selfSend = is instanceof Number && ((Number) is).intValue() == 1;
             // isSend 也必须摘：微信把它改成 0，消息就会跑到"对方"那一侧（实测 18:51）。
-            values.remove(F_TYPE);
-            values.remove(F_CONTENT);
-            values.remove("isSend");
+            out.remove(F_TYPE);
+            out.remove(F_CONTENT);
+            out.remove("isSend");
         }
-        if (textRevoke) values.remove(F_CONTENT);
+        if (textRevoke) out.remove(F_CONTENT);
         if (watched) {
-            values.remove(F_TYPE);
-            values.remove(F_CONTENT);
-            values.remove("isSend");
+            out.remove(F_TYPE);
+            out.remove(F_CONTENT);
+            out.remove("isSend");
         }
+        a[1] = out;
         if (id > 0) AntiRecall.onBlocked(id, selfSend);
         Status.hit("数据库兜底");
         Status.hit("消息防撤回");

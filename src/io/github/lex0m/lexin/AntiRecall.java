@@ -65,7 +65,7 @@ final class AntiRecall {
 
     private static final char KEY_SEP = '\u001F';
     /** 被撤回的消息压暗到这个透明度：能看出「变淡了」，文字仍然看得清。 */
-    private static final float RECALL_ALPHA = 0.55f;
+    static final float RECALL_ALPHA = 0.55f;
     private static final String BADGE_OTHER = "对方撤回";
     private static final String BADGE_SELF = "自己撤回";
     /** 记录上限：超了按最久没用过的丢，避免无限长。 */
@@ -88,6 +88,17 @@ final class AntiRecall {
     /** 数据库层拦下的撤回：msgId -> 是否自己发起（该层拿不到 talker/svrId）。 */
     private static final Map<Long, Boolean> blockedIds = new java.util.concurrent.ConcurrentHashMap<>();
     /** 行 -> 它当前绑定的 msgId（数据库兜底按这个匹配）。 */
+    /** 行 -> 当前绑定的消息对象（只用来判方向，弱引用，随行回收）。 */
+    /** 撤回发生时刻（key -> 时间戳），给"换行对象后补播动效"用。 */
+    private static final Map<String, Long> recalledAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** 已经为哪个 key 播过动效（同一个 key 只演一次）。 */
+    private static final java.util.Set<String> animDone =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+
+    private static final Map<View, Object> boundMsg =
+            Collections.synchronizedMap(new WeakHashMap<View, Object>());
+
     private static final Map<View, Long> boundId =
             Collections.synchronizedMap(new WeakHashMap<View, Long>());
 
@@ -96,6 +107,7 @@ final class AntiRecall {
 
     private static final class Mark {
         View content;
+        boolean selfRecall;
         float previousAlpha = 1f;
         Drawable tag;
         /** 行原本的底部内边距（-1 = 没改过），给标签腾地方时临时加大。 */
@@ -164,6 +176,8 @@ final class AntiRecall {
     // ── 安装 ────────────────────────────────────────────────────────────────
 
     static void install() {
+        // v1.7.24：同一代加载器上装过就不再重复挂（热生效/补装会重复调用）
+        if (Once.done("recall", Features.epoch())) return;
         restore();
         boolean core = hookSysmsg();
         boolean direct = hookRevokeHandler();
@@ -186,6 +200,7 @@ final class AntiRecall {
         Status.note("消息防撤回", any
                 ? ("撤回已在本地失效" + (direct ? "（直接拦 doRevokeMsg）" : "（sysmsg 抹类型）"))
                 : "当前微信版本未适配");
+        if (any || mark > 0) Once.mark("recall", Features.epoch());
     }
 
     /**
@@ -210,7 +225,7 @@ final class AntiRecall {
                         }
                     }
                     Boolean sf = blockedIds.get(msgId);
-                    for (View v : hit) mark(v, sf != null && sf);
+                    for (View v : hit) mark(v, sf != null && sf, true);
                 } catch (Throwable ignored) {
                     // 仅外观
                 }
@@ -244,8 +259,22 @@ final class AntiRecall {
         }
     }
 
-    /** 撤回后，把屏幕上已经画出这条消息的行全部重刷一遍标记。 */
-    private static void onRecalled(final String key) {
+    /** 刚发生（1.5 秒内）且还没演过动效的撤回 → 允许补播一次。 */
+    private static boolean freshRecall(String key) {
+        if (key == null) return false;
+        Long t = recalledAt.get(key);
+        if (t == null) return false;
+        if (System.currentTimeMillis() - t > 1500L) return false;
+        if (!animDone.add(key)) return false;        // 已经演过：不再重复
+        return true;
+    }
+
+    /** 撤回后，把屏幕上已经画出这条消息的行全部重刷一遍标记（方向以本次事件为准）。 */
+    private static void onRecalled(final String key, final boolean selfRecall) {
+        if (key != null) {
+            recalledAt.put(key, System.currentTimeMillis());
+            if (recalledAt.size() > 200) recalledAt.clear();
+        }
         persist(false);
         new Handler(Looper.getMainLooper()).post(new Runnable() {
             @Override
@@ -257,9 +286,21 @@ final class AntiRecall {
                             if (key.equals(e.getValue())) hits.add(e.getKey());
                         }
                     }
-                    synchronized (recalled) {
-                        Boolean self = recalled.get(key);
-                        for (View v : hits) mark(v, self != null && self);
+                    for (View v : hits) {
+                        // 方向：优先信消息自己的 field_isSend（下游 doRevokeMsg 分不清方向），
+                        // 拿不到才用事件里的标记。
+                        Object m = boundMsg.get(v);
+                        Boolean sent = isSend(m);
+                        boolean dir = sent != null ? sent : selfRecall;
+                        if (dir && !Prefs.onDefault(Prefs.K_RECALL_SELF)) continue;
+                        // 已标错方向的行先清掉再按正确方向重贴，且不重播动画。
+                        Mark existing = marked.get(v);
+                        if (existing != null && existing.selfRecall != dir) {
+                            clearMark(v);
+                            mark(v, dir, false);
+                        } else {
+                            mark(v, dir, freshRecall(key));
+                        }
                     }
                 } catch (Throwable ignored) {
                     // 仅外观
@@ -303,8 +344,10 @@ final class AntiRecall {
                                     String key = makeKey((String) talker, String.valueOf(svrId));
                                     synchronized (recalled) {
                                         if (!recalled.containsKey(key)) {
+                                            // 下游 doRevokeMsg 看不出方向，先按"对方"记；
+                                            // 行绑定时会用消息自己的 field_isSend 纠正。
                                             recalled.put(key, false);
-                                            onRecalled(key);
+                                            onRecalled(key, false);
                                         }
                                     }
                                 }
@@ -357,11 +400,17 @@ final class AntiRecall {
                     Object repl = map.get(REPLACE_MSG);
                     boolean selfRecall = repl != null && String.valueOf(repl).contains(SELF_MARK);
                     recalled.put(key, selfRecall);
-                    if (!selfRecall) {
-                        // 抹掉类型：微信不再认这条撤回指令，原消息保留，也不会再插一条撤回提示
+                    // ★ v1.7.29：自己撤回也拦。
+                    //   以前这里对 self 不清 type（注释写的是"微信自己就有提示，别叠两个"），
+                    //   但结果是**自己撤回完全没变化**：微信照常把本地消息改写成
+                    //   「你撤回了一条消息」，气泡消失，动效与徽标都没有机会出现。
+                    //   现在两个方向走同一条路：清 type → 消息保留 → onRecalled 触发动效。
+                    //   代价是自己撤回后不再有微信原生的「重新编辑」入口（它挂在被删的那条提示上），
+                    //   所以面板给了「自己撤回也保留」开关（默认开），关掉后自己撤回仍按微信原生删除。
+                    if (!selfRecall || Prefs.onDefault(Prefs.K_RECALL_SELF)) {
                         map.put(TYPE_KEY, null);
                     }
-                    onRecalled(key);
+                    onRecalled(key, selfRecall);
                 } catch (Throwable ignored) {
                     // 不打扰宿主的解析结果
                 }
@@ -598,26 +647,66 @@ final class AntiRecall {
     // ── 行的绑定与标记 ──────────────────────────────────────────────────────
 
     private static void bind(View row, Object msg) {
-        // 行会被 RecyclerView 复用：先无条件清掉上一次的标记，否则会串到别的消息上
+        // 行会被 RecyclerView 复用：先判断"是不是同一条消息又绑了一次"。
+        // ★ v1.7.30：微信在撤回后会刷新列表，同一条消息常常在同一行上**二次绑定**。
+        //   以前这里无条件 clearMark → RecallFx.cancel()，正在播的消散被掐断，
+        //   用户看到的就是"气泡闪一下、直接变成最后效果"。同消息重绑必须保留现有标记/动效。
+        String boundKey = msg == null ? null : keyOf(msg);
+        String prevKey = bound.get(row);
+        if (boundKey != null && boundKey.equals(prevKey) && marked.containsKey(row)) {
+            boundMsg.put(row, msg);
+            return;
+        }
         clearMark(row);
         if (msg == null || !Prefs.onDefault(Prefs.K_RECALL)) return;
-        String key = keyOf(msg);
+        String key = boundKey;
         bound.put(row, key);
+        boundMsg.put(row, msg);
         Long mid = msgIdOf(msg);
         if (mid != null) boundId.put(row, mid);
         Boolean byId = mid == null ? null : blockedIds.get(mid);
         if (byId != null) {
             // 数据库层拦下的撤回：UI 没收到任何"被撤回"信号，标记只能靠这里补
-            mark(row, byId);
+            mark(row, byId, false);      // 这条是数据库兜底补的旧撤回，滚动回来不该再演一遍
             return;
         }
         Boolean self;
         synchronized (recalled) {
             self = recalled.get(key);
         }
-        // 只给「对方撤回」贴标记：自己撤回微信自己就有「你撤回了一条消息」，
-        // 再叠一个标签就成了两个提示打架。
-        if (self != null && !self) mark(row, false);
+        if (self != null) {
+            // v1.7.29：方向以**消息自己的 field_isSend** 为准 —— 下游 doRevokeMsg 只有一个
+            // 布尔可记，自己撤回会被先记成"对方"。这里顺手把表纠正回来，重绑定时就用对的方向。
+            Boolean sent = isSend(msg);
+            if (sent != null && sent != self) {
+                synchronized (recalled) {
+                    recalled.put(key, sent);
+                }
+                self = sent;
+            }
+            // 两个方向都贴（对方=红「对方撤回」/ 自己=蓝「自己撤回」）；
+            // 自己这条受「自己撤回也保留」开关控制。
+            // v1.7.30：如果这条撤回是刚刚发生的（1.5 秒内），且这一行还没演过，
+            // 就在**新绑定的行**上补播一次动效 —— 微信换行对象时动效不会丢。
+            if (!self || Prefs.onDefault(Prefs.K_RECALL_SELF)) {
+                mark(row, self, freshRecall(key));
+            }
+        }
+    }
+
+    /** 消息方向：field_isSend（1=自己发的）。拿不到返回 null。 */
+    private static Boolean isSend(Object msg) {
+        if (msg == null) return null;
+        try {
+            Field f = Silent.fieldDeep(msg.getClass(), "field_isSend");
+            if (f == null) return null;
+            Object v = Silent.get(f, msg);
+            if (v instanceof Boolean) return (Boolean) v;
+            if (v instanceof Number) return ((Number) v).intValue() != 0;
+        } catch (Throwable ignored) {
+            // 没有这个字段就按事件的方向
+        }
+        return null;
     }
 
     /** 取消息对象的 field_msgId（数据库兜底按它匹配）。 */
@@ -634,24 +723,84 @@ final class AntiRecall {
         return null;
     }
 
-    private static void mark(View row, boolean selfRecall) {
+    /**
+     * 给一行打「已撤回」标记。
+     *
+     * @param animate 只有**当次真的发生了撤回**才播动效（v1.7.28）：
+     *                行重新绑定（滚动回来、切会话回来）只是恢复静态标记，再演一遍动画
+     *                会变成"每次滑回来都抽搐一下"。
+     */
+    private static void mark(View row, boolean selfRecall, boolean animate) {
         if (row == null || marked.containsKey(row)) return;
         View content = contentOf(row);
         if (content == null) return;
-        Mark m = new Mark();
+        final Mark m = new Mark();
         m.content = content;
+        m.selfRecall = selfRecall;
         m.previousAlpha = content.getAlpha();
-        try {
-            content.setAlpha(RECALL_ALPHA);
-        } catch (Throwable ignored) {
-            return;
-        }
-        m.tag = attachTag(row, content, selfRecall);
         marked.put(row, m);
+        if (animate) {
+            try {
+                if (RecallFx.play(row, content, new Runnable() {
+                    @Override
+                    public void run() {
+                        settle(row, m, true);
+                    }
+                })) {
+                    return;             // 动效接管：结束时由 settle() 落最终状态
+                }
+            } catch (Throwable ignored) {
+                // 动效失败就退回瞬间态
+            }
+        }
+        settle(row, m, animate);
+    }
+
+    /**
+     * 动效结束（或不需要动效）后的静态态：半透明 + 胶囊。
+     *
+     * @param fade 只有"当次撤回"才让胶囊淡入；滚动回来恢复静态标记时直接显示，
+     *             否则每次滑回来胶囊都会闪一下。
+     */
+    private static void settle(View row, Mark m, boolean fade) {
+        try {
+            if (row == null || m == null || marked.get(row) != m) return;   // 行已被复用/标记已清
+            if (m.content == null) return;
+            m.content.setAlpha(RECALL_ALPHA);
+            if (m.tag == null) {
+                m.tag = attachTag(row, m.content, m.selfRecall);
+                if (m.tag != null && fade) fadeIn(m.tag);
+            }
+        } catch (Throwable ignored) {
+            // 仅外观
+        }
+    }
+
+    /** 胶囊淡入（160ms）。只对框架的 BitmapDrawable 调 setAlpha，树里不出现模块类。 */
+    private static void fadeIn(final android.graphics.drawable.Drawable tag) {
+        try {
+            tag.setAlpha(0);
+            android.animation.ValueAnimator a = android.animation.ValueAnimator.ofInt(0, 255);
+            a.setDuration(160L);
+            a.addUpdateListener(new android.animation.ValueAnimator.AnimatorUpdateListener() {
+                @Override
+                public void onAnimationUpdate(android.animation.ValueAnimator anim) {
+                    try {
+                        tag.setAlpha((Integer) anim.getAnimatedValue());
+                    } catch (Throwable ignored) {
+                        // 仅外观
+                    }
+                }
+            });
+            a.start();
+        } catch (Throwable ignored) {
+            try { tag.setAlpha(255); } catch (Throwable ignored2) { }
+        }
     }
 
     private static void clearMark(View row) {
         Mark m = marked.remove(row);
+        try { RecallFx.cancel(row); } catch (Throwable ignored) { }
         if (m == null) return;
         try {
             if (m.content != null) m.content.setAlpha(m.previousAlpha);

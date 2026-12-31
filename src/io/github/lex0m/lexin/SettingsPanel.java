@@ -27,9 +27,15 @@ final class SettingsPanel {
 
     private static final String T = "svc-ui: ";
     private static final String GROUP_ID = "186737276";
+    /** 适配状态卡是收起还是展开（默认收起：那一块 20 行，展开会顶掉两屏开关）。 */
+    static final String K_UI_STATUS_OPEN = "ui_st_open";
+    /** 兼容性卡是否展开（v1.7.27，同样只写本侧，不唤醒模块进程）。 */
+    static final String K_UI_ENV_OPEN = "ui_env_open";
 
     private static volatile boolean showing = false;
     private static volatile Dialog current;
+    /** 上次关面板时的滚动位置：重开时恢复，避免"改一项就跳回顶部"。 */
+    private static volatile int lastScrollY = 0;
 
     static boolean isShowing() {
         return showing;
@@ -62,6 +68,9 @@ final class SettingsPanel {
                             + " " + t.getMessage();
                     Storage.diag(why);
                     log(why);
+                    // v1.7.26：失败必须让用户看见，否则就是"入口点了没反应"
+                    toast(host, "面板打开失败：" + t.getClass().getSimpleName()
+                            + "（可先重启微信再试）");
                 }
             }
         });
@@ -80,25 +89,21 @@ final class SettingsPanel {
 
     private static void build(final Activity host) {
         showing = true;
+        // v1.7.27：按系统深浅色切一套配色。以前只有"禁止系统强转"，深色系统下永远是一块发光白板。
+        Ui.theme(host);
         // v1.7.10：面板开着的时候，卡片图一律不铺（面板里的对话框行也是 RecyclerView，
         // 85% 屏宽，图打底会让「裁剪区域」这类选项看不清）。关掉面板立刻恢复。
         Beautify.setPanelOpen(true);
 
         final Dialog d = new Dialog(host,
                 android.R.style.Theme_DeviceDefault_Light_NoActionBar);
-        d.setOnDismissListener(new DialogInterface.OnDismissListener() {
-            @Override
-            public void onDismiss(DialogInterface dialog) {
-                showing = false;
-                Beautify.setPanelOpen(false);
-            }
-        });
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         Window w = d.getWindow();
         if (w != null) {
             w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
             w.setBackgroundDrawable(Ui.pageBg(host));
             Ui.noForceDark(w);          // 深色模式下别把浅色面板强制反转
+            Ui.edgeToEdge(w);           // v1.7.31：面板全屏 dialog 也按真实 insets 让开系统栏
         }
 
         ScrollView scroll = new ScrollView(host);
@@ -119,6 +124,22 @@ final class SettingsPanel {
                     }
                 });
         root.addView(hero);
+
+        // ── 搜索（v1.7.27）──
+        // 40+ 行只能滚是上一轮明确列出的短板。搜索框放在标题卡下面：不占一屏、随时可用，
+        // 过滤只动可见性，不重建任何行（重建会丢掉开关的本地状态与滚动位置）。
+        LinearLayout searchCard = Ui.card(host);
+        final android.widget.EditText search = new android.widget.EditText(host);
+        search.setHint("搜索设置项：防撤回 / 原图 / 步数 / 透明…");
+        search.setSingleLine(true);
+        search.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        search.setTextColor(Ui.TEXT);
+        search.setHintTextColor(Ui.SUB);
+        search.setBackground(null);
+        int sp = Ui.dp(host, 14);
+        search.setPadding(sp, Ui.dp(host, 4), sp, Ui.dp(host, 4));
+        searchCard.addView(search);
+        root.addView(searchCard);
 
         // ── 每日一言 ──
         LinearLayout quote = Ui.card(host);
@@ -172,18 +193,15 @@ final class SettingsPanel {
             }
         });
         group.addView(g);
-        Ui.infoRow(host, group, "点一下可以复制群号；有问题或建议欢迎进群反馈。", Ui.SUB);
         root.addView(group);
 
-        // ── 适配状态（v1.7 三态） ──
+        // ── 适配状态（v1.7 三态，v1.7.24 可折叠） ──
         LinearLayout st = Ui.card(host);
-        Ui.section(host, st, "当前微信适配状态", Ui.OK);
         // v1.7.8：微信版本 vs 锚点表覆盖。装了新版微信后，用户只会看到一堆红项，
         // 然后以为"模块坏了"——这里先把真正的原因说在前面。
         // v1.7.9：升级成「兼容性结论」——版本不在表里只是其中一条依据，
         // 主判据改成"未适配功能占比"（借 wcx VersionCompat 的分档思路，不按版本号一刀切）。
         String compTip = compatNote(host);
-        if (compTip != null) Ui.infoRow(host, st, compTip, Ui.WARN);
         // v1.6：微信内面板能看到真实命中数（同一进程），不再只报"已生效"
         // v1.7：把「已就位但还没触发」从"未命中（红）"里拆出来单独着色。
         //       真机 2026-11-16：18 项里 16 项红，其实 14 项只是没碰到触发操作，
@@ -194,8 +212,20 @@ final class SettingsPanel {
             else if (r.state() == Status.ARMED) nReady++;
             else nNone++;
         }
-        Ui.infoRow(host, st, "已命中 " + nHit + " 项 · 等触发 " + nReady + " 项 · 未适配 " + nNone + " 项"
-                + (nReady > 0 ? "（蓝色项正常，照提示做一次操作就会变绿）" : ""), Ui.SUB);
+        String stSummary = "命中 " + nHit + " · 等触发 " + nReady + " · 未适配 " + nNone
+                + (Storage.confident() ? "" : " · 配置未连上");
+        // v1.7.24：这一块 20 行文字把面板前两屏全占了，改成可折叠，状态记进配置。
+        LinearLayout stBody = Ui.collapsible(host, st, "当前微信适配状态", stSummary, Ui.OK,
+                Storage.on(K_UI_STATUS_OPEN, false), new Ui.Fold() {
+                    @Override
+                    public void on(boolean open) {
+                        // 只改本侧：折叠状态不需要唤醒模块进程
+                        Storage.setLocal(K_UI_STATUS_OPEN, open);
+                    }
+                });
+        if (compTip != null) Ui.infoRow(host, stBody, compTip, Ui.WARN);
+        Ui.infoRow(host, stBody, "绿=已命中 · 蓝=等触发 · 红=未适配"
+                + (nReady > 0 ? "（蓝项做一次对应操作就会变绿）" : ""), Ui.SUB);
 
         for (Map.Entry<String, Probe.Row> e : Probe.all().entrySet()) {
             Probe.Row r = e.getValue();
@@ -219,7 +249,7 @@ final class SettingsPanel {
                 detail = "未适配（当前微信版本自动跳过）";
             }
             if (r.note != null && !r.note.isEmpty()) detail += " · " + r.note;
-            st.addView(Ui.statusLine(host, color, e.getKey(), detail));
+            stBody.addView(Ui.statusLine(host, color, e.getKey(), detail));
         }
         // actionRow 内部已经把这一行加进卡片了，这里不要再 addView 一次
         Ui.actionRow(host, st, "独立设置页",
@@ -228,8 +258,7 @@ final class SettingsPanel {
                     public void run() {
                         try {
                             android.content.Intent i = new android.content.Intent();
-                            i.setClassName("io.github.lex0m.lexin",
-                                    "io.github.lex0m.lexin.SettingsActivity");
+                            i.setClassName(Veil.PKG, Veil.ACT_SETTINGS);
                             i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
                             host.startActivity(i);
                         } catch (Throwable ignored) {
@@ -237,8 +266,7 @@ final class SettingsPanel {
                         }
                     }
                 });
-        Ui.actionRow(host, st, "重新自动适配",
-                "清掉学习缓存，重新扫一遍微信 dex", Ui.OK, new Runnable() {
+        Ui.actionRow(host, st, "重新自动适配", "清缓存重扫", Ui.OK, new Runnable() {
                     @Override
                     public void run() {
                         Anchors.forget();
@@ -251,7 +279,7 @@ final class SettingsPanel {
         // 面板跑在微信进程，读不到模块私有目录的 index.tsv，所以这里只给路径 + 一键复制；
         // 真实文件列表在独立设置页（那边是模块自己的进程）。
         Ui.actionRow(host, st, "乐信工作目录",
-                "Download/乐信/　语音 · 背景 · 诊断（点一下复制路径）", Ui.OK, new Runnable() {
+                "Download/乐信/（点击复制）", Ui.OK, new Runnable() {
                     @Override
                     public void run() {
                         try {
@@ -265,8 +293,8 @@ final class SettingsPanel {
                         }
                     }
                 });
-        Ui.actionRow(host, st, "诊断信息",
-                diagLabel(host) + "（点一下切换诊断日志）", Ui.OK, new Runnable() {
+        Ui.actionRow(host, st, "诊断日志",
+                (Log.runtimeOn() ? "已开启" : "已关闭") + "（点击切换）", Ui.OK, new Runnable() {
                     @Override
                     public void run() {
                         boolean on = !Log.runtimeOn();
@@ -281,12 +309,12 @@ final class SettingsPanel {
                 });
         // v1.7.11：一键诊断导出。面板跑在微信进程，Status/日志环都在这一侧，导出的现场最全。
         Ui.actionRow(host, st, "一键诊断导出",
-                "环境 · 配置 · 锚点 · 功能状态 · 最近日志 → Download/乐信/诊断/", Ui.OK,
+                "→ Download/乐信/诊断/", Ui.OK,
                 new Runnable() {
                     @Override
                     public void run() {
                         toast(host, "正在打包诊断信息…");
-                        new Thread(new Runnable() {
+                        Veil.thread(new Runnable() {
                             @Override
                             public void run() {
                                 final String where = Diagnosis.export(host);
@@ -311,48 +339,109 @@ final class SettingsPanel {
                                     }
                                 });
                             }
-                        }, "lexin-diag").start();
+                        }).start();   // v1.7.32：以前漏了 start()，只弹 toast 实际没起线程
                     }
                 });
         root.addView(st);
 
+        // ── 兼容性（v1.7.27）──
+        // 回答一个换设备后最先要问的问题：这台机器上哪些路径能用、哪些被系统限制。
+        // 内容全部来自 Env（系统/ROM/ABI/框架/内嵌/多用户/屏幕/权限），不是免责声明。
+        LinearLayout envCard = Ui.card(host);
+        LinearLayout envBody = Ui.collapsible(host, envCard, "兼容性", Env.summary(), Ui.READY,
+                Storage.on(K_UI_ENV_OPEN, false), new Ui.Fold() {
+                    @Override
+                    public void on(boolean open) {
+                        Storage.setLocal(K_UI_ENV_OPEN, open);
+                    }
+                });
+        // v1.7.27：正文按需打开。Env.report() 会读宿主 APK 的注入标记（判断内嵌形态），
+        // 在 UI 线程上做这件事会让"打开面板"慢几百毫秒 —— 用户点开详情时再算。
+        Ui.actionRow(host, envBody, "兼容性详情",
+                "系统 / 框架 / ABI / 授权 / 适配来源 / 建议", Ui.TEXT, new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            showText(host, "兼容性", Env.report());
+                        } catch (Throwable t) {
+                            toast(host, "环境探测不可用：" + t.getClass().getSimpleName());
+                        }
+                    }
+                });
+        // 分身/多用户：模块 App 若只装在主用户，独立设置页与转码组件在分身里都不存在。
+        // 这不是猜测，Env 直接从 uid 推出来的（Process.myUid()/100000）。
+        if (Env.secondaryUser()) {
+            Ui.infoRow(host, envBody, "当前微信运行在分身/多用户（user " + Env.userId()
+                    + "）：模块 App 的组件与独立设置页在这个用户里可能不存在，"
+                    + "配置以本面板为准。", Ui.WARN);
+        }
+        Ui.actionRow(host, envBody, "应用详情页", "自启动 / 电池策略 / 权限在这里改", Ui.READY,
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        openAppDetails(host);
+                    }
+                });
+        // 电池白名单：MIUI/HyperOS 等 ROM 冻结后台进程时，配置与转码都会"看运气"。
+        // 声明了 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 却一直没有入口，这里补上。
+        Ui.actionRow(host, envBody, "电池优化白名单", "避免后台被冻结导致配置/转码延迟", Ui.READY,
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        requestBatteryWhitelist(host);
+                    }
+                });
+        root.addView(envCard);
+
         // ── 功能分组 ──
         LinearLayout g1 = Ui.card(host);
         Ui.section(host, g1, "聊天行为", Ui.C_CHAT);
-        addSwitch(host, g1, Prefs.K_RECALL, "消息防撤回",
-                "保留对方撤回的消息，并在气泡旁边标注方向", Ui.C_CHAT);
-        addSwitch(host, g1, Prefs.K_MOMENTS, "朋友圈保留",
-                "对方删掉的评论与动态，本机留副本", Ui.C_CHAT);
-        addSwitch(host, g1, Prefs.K_ADS, "屏蔽广告位",
-                "关闭开屏、小程序与朋友圈信息流广告", Ui.C_CHAT);
+        addSwitch(host, g1, Prefs.K_RECALL, "消息防撤回", "对方/自己撤回都留档并标注", Ui.C_CHAT);
+        // v1.7.29：自己撤回以前是"拦了但不标记"，表现就是没有变化；现在两个方向都走同一条路。
+        // 保留开关是因为拦下自己撤回会失去微信原生的「重新编辑」入口。
+        addSwitch(host, g1, Prefs.K_RECALL_SELF, "自己撤回也保留",
+                "关掉＝自己撤回仍按微信原生删除（保留原生「重新编辑」）", Ui.C_CHAT);
+        // v1.7.28：撤回动效（抖音 @蓝悠 演示里的那种"消散"，以及腾讯专利 CN112035206A 描述的做法：
+        // 撤回时先在消息区域播放一段覆盖动画，再处理消息本身）。这里动画结束后不删除，落到留档态。
+        addAction(host, g1, "撤回动效", RecallFx.modeLabel(), Ui.C_CHAT, new Runnable() {
+            @Override
+            public void run() {
+                final int[] vals = {RecallFx.DISSOLVE, RecallFx.FADE, RecallFx.OFF};
+                final String[] labels = {"粒子消散（默认）", "淡出（省电）", "关闭（直接半透明）"};
+                choose(host, "撤回动效", labels,
+                        indexOf(Storage.num(RecallFx.K_ANIM, RecallFx.DISSOLVE), vals), new Pick() {
+                            @Override
+                            public void on(int i) {
+                                Storage.setNum(RecallFx.K_ANIM, vals[i]);
+                                toast(host, "撤回动效：" + labels[i]);
+                                dismissAndReopen(host);
+                            }
+                        });
+            }
+        });
+        addSwitch(host, g1, Prefs.K_MOMENTS, "朋友圈保留", "删除的评论/动态留副本", Ui.C_CHAT);
+        addSwitch(host, g1, Prefs.K_ADS, "屏蔽广告位", "开屏 · 小程序 · 朋友圈", Ui.C_CHAT);
         root.addView(g1);
 
         LinearLayout g2 = Ui.card(host);
         Ui.section(host, g2, "本地限制与媒体", Ui.C_LOCAL);
-        addSwitch(host, g2, Prefs.K_LIMITS, "放宽本地限制",
-                "放宽表情包数量、消息多选、状态字数上限", Ui.C_LOCAL);
-        addSwitch(host, g2, Prefs.K_MEDIA, "自动查看原图",
-                "浏览图片时自动切到原图，无需手动点", Ui.C_LOCAL);
+        addSwitch(host, g2, Prefs.K_LIMITS, "放宽本地限制", "表情包 · 多选 · 状态字数", Ui.C_LOCAL);
+        addSwitch(host, g2, Prefs.K_MEDIA, "自动查看原图", "每张图首次打开时切原图", Ui.C_LOCAL);
         root.addView(g2);
 
         LinearLayout g3 = Ui.card(host);
         Ui.section(host, g3, "表情玩法", Ui.C_PLAY);
         // v1.7：拍一拍防误触（只拦自己双击头像拍出去，别人拍我照常）
-        addSwitch(host, g3, Prefs.K_PAT_BLOCK, "拍一拍防误触",
-                "默认开。双击头像不再拍出去，别人拍你照常显示（关掉要重启微信）", Ui.C_PLAY);
-        addSwitch(host, g3, Prefs.K_DICE, "骰子点数自选",
-                "长按表情面板的骰子可指定点数（或保持随机）", Ui.C_PLAY);
-        addSwitch(host, g3, Prefs.K_FIST, "猜拳结果自选",
-                "长按表情面板的猜拳可指定出拳", Ui.C_PLAY);
+        addSwitch(host, g3, Prefs.K_PAT_BLOCK, "拍一拍防误触", "双击头像不拍出", Ui.C_PLAY);
+        addSwitch(host, g3, Prefs.K_DICE, "骰子点数自选", "长按骰子指定点数", Ui.C_PLAY);
+        addSwitch(host, g3, Prefs.K_FIST, "猜拳结果自选", "长按猜拳指定出拳", Ui.C_PLAY);
         root.addView(g3);
 
         // ── 系统与隐私 ──
         LinearLayout g6 = Ui.card(host);
         Ui.section(host, g6, "系统与隐私", Ui.C_LOCAL);
-        addSwitch(host, g6, Prefs.K_SCAN, "解除扫码限制",
-                "相册、长按图片识别二维码不再受限（按相机场景处理）", Ui.C_LOCAL);
-        addSwitch(host, g6, Steps.K_ON, "运动步数修改",
-                "传感器层改写，微信侧零改动；当前：" + Steps.label(), Ui.C_LOCAL);
+        addSwitch(host, g6, Prefs.K_SCAN, "解除扫码限制", "相册/长按图片可识别", Ui.C_LOCAL);
+        addSwitch(host, g6, Steps.K_ON, "运动步数修改", "当前：" + Steps.label(), Ui.C_LOCAL);
         addAction(host, g6, "步数模式", STEP_MODE_LABELS[indexOf(Storage.num(Steps.K_MODE, 2), STEP_MODES)],
                 Ui.C_LOCAL, new Runnable() {
                     @Override
@@ -363,7 +452,7 @@ final class SettingsPanel {
                                     public void on(int i) {
                                         Storage.setNum(Steps.K_MODE, STEP_MODES[i]);
                                         Storage.setOn(Steps.K_ON, true);
-                                        toast(host, "已切换：" + STEP_MODE_LABELS[i] + "（重进微信生效）");
+                                        toast(host, "已切换：" + STEP_MODE_LABELS[i] + "（立即生效）");
                                     }
                                 });
                     }
@@ -381,7 +470,7 @@ final class SettingsPanel {
                                 public void on(int i) {
                                     Storage.setNum(Steps.K_MUL, vals[i]);
                                     Storage.setOn(Steps.K_ON, true);
-                                    toast(host, "倍率 " + labels[i] + "（重进微信生效）");
+                                    toast(host, "倍率 " + labels[i] + "（立即生效）");
                                 }
                             });
                 } else if (mode == 3) {
@@ -417,27 +506,19 @@ final class SettingsPanel {
                                 });
                     }
                 });
-        Ui.infoRow(host, g6, "步数在传感器层改写，微信不碰；"
-                + "倍率按真实步数放大，自动增加按小时往上抬，直接增加是把 N 步一次性加上去"
-                + "（加完就撒手，真实步数照常累加，不会把数字钉死）；都受上限约束。", Ui.SUB);
         root.addView(g6);
 
         // ── 转发增强 ──
         LinearLayout g7 = Ui.card(host);
         Ui.section(host, g7, "转发增强", Ui.C_CHAT);
-        addSwitch(host, g7, Prefs.K_FWD_MENU, "长按菜单加转发入口",
-                "不改微信任何判定，只在长按菜单里加一项「" + "转发（乐信）" + "」", Ui.C_CHAT);
-        addSwitch(host, g7, Prefs.K_FWD_SELECT, "解除多选上限",
-                "放宽多选消息的数量限制", Ui.C_CHAT);
-        Ui.infoRow(host, g7, "原则：不伪造消息、不经手上传，只放行或调用微信自己的链路；"
-                + "新功能默认关闭，确认没问题再开。", Ui.SUB);
+        addSwitch(host, g7, Prefs.K_FWD_MENU, "长按菜单加转发入口", "多一项「转发（乐信）」", Ui.C_CHAT);
+        addSwitch(host, g7, Prefs.K_FWD_SELECT, "解除多选上限", "多选消息不限数量", Ui.C_CHAT);
         root.addView(g7);
 
         // ── v1.3 新功能 ──
         LinearLayout g8 = Ui.card(host);
         Ui.section(host, g8, "语音 · 底栏 · 标签", Ui.C_CHAT);
-        addSwitch(host, g8, Prefs.K_VOICE_TEXT, "自动语音转文字",
-                "收到语音自动调微信官方转文字（不接第三方识别）", Ui.C_CHAT);
+        addSwitch(host, g8, Prefs.K_VOICE_TEXT, "自动语音转文字", "收到语音自动转", Ui.C_CHAT);
         // v1.7.8：导出码率可选。参数链早就贯通（ConvertActivity 与 ForwardPlus→CfgBus 两条入口
         // 读同一个 voice_kbps 键），唯一缺口是面板没入口 ⇒ 实际永远跑默认 48kbps。
         addAction(host, g8, "语音导出码率",
@@ -457,20 +538,15 @@ final class SettingsPanel {
                                 });
                     }
                 });
-        addSwitch(host, g8, Prefs.K_FLOAT_FOOTER, "悬浮聊天底栏",
-                "聊天输入栏改成悬浮卡片（圆角 + 阴影 + 侧边距）", Ui.C_CHAT);
-        addSwitch(host, g8, Prefs.K_HOME_FLOAT_TAB, "主页悬浮底栏",
-                "主页底部 TabBar 改成悬浮圆角卡片（仿 TG）", Ui.C_CHAT);
-        addSwitch(host, g8, Prefs.K_BATCH_LABEL, "批量分类标签",
-                "给多个好友批量打标签（走微信官方接口）", Ui.C_CHAT);
+        addSwitch(host, g8, Prefs.K_FLOAT_FOOTER, "悬浮聊天底栏", "输入栏悬浮卡片", Ui.C_CHAT);
+        addSwitch(host, g8, Prefs.K_HOME_FLOAT_TAB, "主页悬浮底栏", "主页底栏悬浮卡片", Ui.C_CHAT);
+        addSwitch(host, g8, Prefs.K_BATCH_LABEL, "批量分类标签", "多好友批量打标签", Ui.C_CHAT);
         addAction(host, g8, "批量打标签", "选标签 → 选好友 → 应用", Ui.C_CHAT, new Runnable() {
             @Override
             public void run() {
                 batchLabelFlow(host);
             }
         });
-        Ui.infoRow(host, g8, "自动语音转文字 = 收到语音后微信自己转文字（同长按 → 转文字）；"
-                + "批量标签复用微信官方 netscene，服务器侧与你手动打标签完全一致。", Ui.SUB);
         root.addView(g8);
 
         // ── 外观 ──
@@ -610,11 +686,8 @@ final class SettingsPanel {
         // v1.7：把「面板上有、代码里没读」的开关标出来。
         // 审查抓到 6 个假开关：玻璃背景（已接线）、背景图、模糊、模糊强度、裁剪 4 键。
         // 留一个点了没反应的开关，比直接少一个开关更伤信任。
-        Ui.infoRow(host, g5, "背景图 / 裁剪 / 模糊 v1.7.10 已接上（每行一张图，会随列表滚动——卡片本来就该跟内容走）。"
-                + "模糊需要 API 31+，Android 12 以下保持原图。", Ui.SUB);
         addSwitch(host, g5, Beautify.K_CARD_ON, "聊天条卡片化", "缩进留边、圆角、独立背景", Ui.C_SKIN);
-        addSwitch(host, g5, Beautify.K_CARD_GLASS, "聊天条玻璃背景",
-                "全透明磨砂玻璃（透过聊天条看到背景，文字清晰）", Ui.C_SKIN);
+        addSwitch(host, g5, Beautify.K_CARD_GLASS, "聊天条玻璃背景", "磨砂玻璃", Ui.C_SKIN);
         addAction(host, g5, "聊天条背景图", imgLabel(Beautify.K_CARD_IMG), Ui.C_SKIN, new Runnable() {
             @Override
             public void run() {
@@ -711,7 +784,7 @@ final class SettingsPanel {
                                 });
                     }
                 });
-        addSwitch(host, g5, Beautify.K_CARD_BLUR_ON, "聊天条模糊", "API 31+ 真模糊；换图/改强度后重进列表即生效", Ui.C_SKIN);
+        addSwitch(host, g5, Beautify.K_CARD_BLUR_ON, "聊天条模糊", "API 31+", Ui.C_SKIN);
         addAction(host, g5, "聊天条模糊强度",
                 "半径 " + Storage.num(Beautify.K_CARD_BLUR_R, 20), Ui.C_SKIN, new Runnable() {
                     @Override
@@ -732,40 +805,259 @@ final class SettingsPanel {
                 });
         root.addView(g5);
 
+        // ── 隐蔽与安全（v1.7.24） ──
+        // 用户报过"有人被微信检测封号"。封号不是单一原因，但能自己控的两头都在这里：
+        //   ① 本地检测面（线程名 / 栈帧 / 包名 / 文件 / prefs 键 / 探针）
+        //   ② 行为频率（自动转文字 / 自动原图 / 批量标签 —— 这些都会打到服务器）
+        LinearLayout gs = Ui.card(host);
+        Ui.section(host, gs, "隐蔽与安全", Ui.WARN);
+        // v1.7.25：环境隐蔽是常开项，不是可选项 —— 面板不给开关，只留一行简述。
+        // 理由：它是"能不能一直在"的前提，不是功能；关掉它的用户等于把自己暴露给检测，
+        // 而用户没有任何判据知道什么时候该关。开关留着只会制造"我关了是不是更稳"的误判。
+        Ui.actionRow(host, gs, "环境隐蔽", "常开 · 已在运行（点击看细节）", Ui.WARN, new Runnable() {
+            @Override
+            public void run() {
+                showText(host, "环境隐蔽（常开）",
+                        "这一项没有开关，始终生效：\n\n"
+                                + "· 拦微信自己的检测探针（栈帧自检 / Tinker 反制链 / 已知 check 列表）\n"
+                                + "· 摘掉模块在栈帧、线程名、包名枚举、文件枚举、prefs 键里的痕迹\n"
+                                + "· 模块自己的查询放行，不会因为隐藏而查不到自己\n\n"
+                                + "为什么不给开关：关掉它没有任何好处，只会把模块暴露给检测；"
+                                + "而用户手上没有判断依据。\n\n"
+                                + "边界：框架自身的注入痕迹（/proc 映射、LSPosed/Vector 组件）与"
+                                + "微信 native 层的 so 校验不在模块控制范围内。\n\n"
+                                + detectiveDetail());
+            }
+        });
+        Ui.actionRow(host, gs, "配置通道", Storage.channelReport(), Ui.WARN, new Runnable() {
+            @Override
+            public void run() {
+                Storage.retryNow();
+                toast(host, "已重新请求配置；3 秒后回来看这一行有没有变成「已连上」");
+                close();
+                show(host);
+            }
+        });
+        if (!Storage.confident()) {
+            // 配置没到 = 面板上所有开关都只是"默认值"，改了也只在本进程生效。
+            // 这句必须显式说，否则用户看到的是一堆开关和一堆"没效果"。
+            Ui.infoRow(host, gs, "配置通道未连上：当前按默认值运行。"
+                    + "常见原因是系统把「微信 → 模块」的广播拦了（冻结/省电策略/广播缓存）；"
+                    + "provider 通道也失败时才会这样。"
+                    + "点上面那行重试；仍不行就先把模块 App 打开一次，再回微信。", Ui.WARN);
+        }
+        addSwitch(host, gs, Safe.K_LOW_RISK, "低风险模式",
+                "自动转文字 / 自动原图 / 批量标签 降速限量，服务器侧曲线更像真人（慢一点，稳一点）", Ui.WARN);
+        Ui.actionRow(host, gs, "本地检测面", detectiveSummary(), Ui.WARN, new Runnable() {
+            @Override
+            public void run() {
+                showText(host, "本地检测面", detectiveDetail());
+            }
+        });
+        Ui.actionRow(host, gs, "行为降噪用量", Safe.report("voice", 2500L, 150)
+                + " 语音 · " + Safe.report("orig", 1500L, 400) + " 原图", Ui.WARN,
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        showText(host, "行为降噪",
+                                "自动语音转文字：今日 " + Safe.report("voice", 2500L, 150) + "（正常上限 150/天）\n"
+                                        + "自动查看原图：今日 " + Safe.report("orig", 1500L, 400) + "（正常上限 400/天）\n"
+                                        + "批量打标签：单次 " + (Safe.low() ? 10 : 30) + " 个封顶，"
+                                        + "每天 " + (Safe.low() ? 60 : 300) + " 个封顶\n\n"
+                                        + "这些动作会打到微信服务器，频率是最像机器的地方；"
+                                        + "闸门只拉长间隔、不改功能语义。低风险模式把间隔拉到 3 倍、上限压到 1/3。");
+                    }
+                });
+        Ui.actionRow(host, gs, "清理落地痕迹",
+                "删掉宿主侧的配置镜像 / 背景图 / 临时文件（模块侧配置保留）", Ui.WARN, new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            boolean ok = Veil.wipe(host);
+                            toast(host, ok ? "已清理：落盘痕迹删除完毕" : "没有需要清理的痕迹");
+                        } catch (Throwable t) {
+                            toast(host, "清理失败：" + t.getClass().getSimpleName());
+                        }
+                    }
+                });
+        root.addView(gs);
+
         // ── 页脚 ──
         LinearLayout about = Ui.card(host);
         Ui.section(host, about, "关于", Ui.SUB);
         Ui.infoRow(host, about, "作者 " + author(host) + " · 版本 " + version(host)
                 + " · 微信 " + WxVersion.label(), Ui.TEXT);
-        Ui.infoRow(host, about, "本模块不收集、不上传任何数据；所有开关只作用于本机。"
-                + "仅供个人学习研究，禁止在国内网络平台传播或售卖。", Ui.SUB);
+        Ui.infoRow(host, about, "不收集、不上传任何数据", Ui.SUB);
         root.addView(about);
-        root.addView(Ui.note(host, "切换即时生效；标了「重进界面」的项需要退出当前页面再进来。"));
+
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence t, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence t, int a, int b, int c) { }
+            @Override public void afterTextChanged(android.text.Editable e) {
+                try {
+                    Ui.filter(root, e == null ? null : e.toString());
+                } catch (Throwable ignored) {
+                    // 过滤失败不影响面板本身
+                }
+            }
+        });
 
         d.setContentView(scroll);
+        current = d;
+        final ScrollView sc = scroll;
+        // v1.7.32：以前这里连设两次 OnDismissListener，后一个覆盖前一个，
+        // 返回键/点外部关面板时 Beautify.setPanelOpen(false) 丢失，卡片图会一直不画。
         d.setOnDismissListener(new DialogInterface.OnDismissListener() {
             @Override
             public void onDismiss(DialogInterface dialog) {
+                try {
+                    lastScrollY = sc.getScrollY();
+                } catch (Throwable ignored) {
+                    // 记不住就从头开始
+                }
                 showing = false;
                 current = null;
+                try { Beautify.setPanelOpen(false); } catch (Throwable ignored) { }
             }
         });
-        current = d;
         log("dialog show(), view=" + d.getWindow().getDecorView().getClass().getName());
         d.show();
+        if (lastScrollY > 0) {
+            scroll.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        scroll.scrollTo(0, lastScrollY);
+                    } catch (Throwable ignored) {
+                        // 忽略
+                    }
+                }
+            });
+        }
         log("dialog shown, isShowing=" + d.isShowing());
     }
 
     // ── 行的语法糖（统一走 Ui，配色按分组） ─────────────────────────────────
 
-    private static void addSwitch(Context ctx, LinearLayout card, final String key,
-                                  String label, String desc, int accent) {
-        Ui.switchRow(ctx, card, label, desc, Prefs.on(key, Prefs.def(key)), accent, new Ui.Toggle() {
+    /**
+     * 开关行（v1.7.24 重做）。
+     *
+     * 以前这里只有一句 {@code Prefs.setOn(key, value)} 就完事：
+     * 写没写进配置、功能有没有真的装上、要不要重启微信 —— 用户全不知道，
+     * 于是"我点开了啊"和"怎么没效果"同时成立。现在三步都必须过：
+     *   ① 写配置；② **回读校验**（写入是否真的落到了镜像里）；③ 交给 {@link Hot} 补装/还原。
+     * 结论直接 toast 出来，写不进去也如实说（而不是假装成功）。
+     */
+    private static void addSwitch(final Context ctx, LinearLayout card, final String key,
+                                  final String label, String desc, int accent) {
+        final String badge = badgeOf(key);
+        Ui.switchRow(ctx, card, label, desc, Prefs.on(key, Prefs.def(key)), accent, badge,
+                new Ui.Toggle() {
             @Override
             public void on(boolean value) {
                 Prefs.setOn(key, value);
+                boolean stuck = Storage.verify(key, value);
+                // 留一行给诊断包：以后再看"用户到底点没点、点到了什么、落没落盘"
+                Storage.diag("toggle " + key + "=" + value + " stuck=" + !stuck
+                        + " pending=" + Storage.pending(key) + " rev=" + Storage.rev());
+                String msg;
+                try {
+                    msg = Hot.apply(ctx instanceof Activity ? (Activity) ctx : null, key, value);
+                } catch (Throwable t) {
+                    msg = "已写入，但补装时出错（" + t.getClass().getSimpleName() + "）";
+                }
+                if (!stuck) {
+                    msg = "配置没落盘（" + (Storage.pending(key) ? "等模块确认" : "读回不一致") + "）· " + msg;
+                }
+                if (badge != null && value) msg = msg + "（当前微信版本未适配）";
+                toast(ctx, label + "：" + msg);
             }
         });
+    }
+
+    /**
+     * 开关键 → 适配状态里的功能名（没有对应探针的返回 null）。
+     *
+     * 探针名是各功能自己 {@code Status.arm("...")} 时写的字符串，这里必须逐字对上，
+     * 对不上的结果只是"没有角标"，不会误标；所以宁可少标也不猜。
+     */
+    private static String featureOf(String key) {
+        if (key == null) return null;
+        if (Prefs.K_RECALL.equals(key)) return "消息防撤回";
+        if (Prefs.K_MOMENTS.equals(key)) return "朋友圈保留";
+        if (Prefs.K_ADS.equals(key)) return "去广告";
+        if (Prefs.K_MEDIA.equals(key)) return "自动查看原图";
+        if (Prefs.K_LIMITS.equals(key)) return "放宽本地限制";
+        if (Prefs.K_SCAN.equals(key)) return "解除扫码限制";
+        if (Prefs.K_DICE.equals(key) || Prefs.K_FIST.equals(key)) return "骰子/猜拳";
+        if (Prefs.K_FWD_MENU.equals(key) || Prefs.K_FWD_SELECT.equals(key)) return "转发增强";
+        if (Prefs.K_VOICE_TEXT.equals(key)) return "自动语音转文字";
+        if (Prefs.K_FLOAT_FOOTER.equals(key)) return "悬浮聊天底栏";
+        if (Prefs.K_HOME_FLOAT_TAB.equals(key)) return "主页悬浮底栏";
+        if (Prefs.K_BATCH_LABEL.equals(key)) return "批量分类标签";
+        if (Prefs.K_PAT_BLOCK.equals(key)) return "拍一拍防误触";
+        if (Steps.K_ON.equals(key)) return "运动步数";
+        if (Prefs.K_THEME.equals(key)) return "界面美化";
+        return null;
+    }
+
+    /**
+     * 开关行角标（v1.7.27）：「未适配」。
+     *
+     * 只在「开关开着 + 这一版微信里没挂上任何 hook」时出现 —— 这正是
+     * "我明明打开了但没效果"的那一类。开关关着、或功能本来就不用 hook（纯本地）时不出角标。
+     */
+    private static String badgeOf(String key) {
+        try {
+            String f = featureOf(key);
+            if (f == null) return null;
+            if (!Prefs.on(key, Prefs.def(key))) return null;
+            if (!Status.all().containsKey(f)) return null;
+            return Status.state(f) == Status.NONE ? "未适配" : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 请求把模块 App 加入电池优化白名单（v1.7.27）。
+     *
+     * 注意：意图里的包名必须是**模块自己**（Veil.PKG），不是跑面板的微信 ——
+     * 用 host.getPackageName() 会把用户带到微信的电池设置页，点了也没用。
+     */
+    private static void requestBatteryWhitelist(Context ctx) {
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager)
+                    ctx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null && pm.isIgnoringBatteryOptimizations(Veil.PKG)) {
+                toast(ctx, "已在白名单里，无需再改");
+                return;
+            }
+        } catch (Throwable ignored) {
+            // 查不到就继续去申请
+        }
+        try {
+            android.content.Intent i = new android.content.Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:" + Veil.PKG));
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+        } catch (Throwable t) {
+            openAppDetails(ctx);
+        }
+    }
+
+    /** 打开本模块的系统应用详情页（自启动/电池策略/权限都在那一页附近）。 */
+    private static void openAppDetails(Context ctx) {
+        try {
+            android.content.Intent i = new android.content.Intent(
+                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            i.setData(android.net.Uri.parse("package:" + Veil.PKG));
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+        } catch (Throwable t) {
+            toast(ctx, "打不开系统设置，请手动到 设置→应用 里找乐信");
+        }
     }
 
     private static void addAction(Context ctx, LinearLayout card, String label, String value,
@@ -851,7 +1143,7 @@ final class SettingsPanel {
             // ① 版本覆盖
             java.util.Set<String> vs = Anchors.knownVersions();
             String cur = HostInfo.versionName(ctx);
-            if (vs != null && !vs.isEmpty() && cur != null && cur.length() > 0 && !vs.contains(cur)) {
+            if (vs != null && !vs.isEmpty() && cur != null && cur.length() > 0 && !vs.contains(WxVersion.tableName())) {
                 java.util.List<String> l = new java.util.ArrayList<>(vs);
                 java.util.Collections.sort(l);
                 sb.append("微信 ").append(cur).append(" 不在锚点表覆盖范围（")
@@ -880,8 +1172,8 @@ final class SettingsPanel {
             // ③ 系统版本区间
             if (!Compat.sdkVerified()) {
                 if (sb.length() > 0) sb.append(" · ");
-                sb.append(Compat.sdkName()).append(" 未在已验证区间（")
-                        .append(Compat.SDK_MIN).append('~').append(Compat.SDK_TESTED).append("）内");
+                sb.append(Compat.sdkName()).append(" 超出已验证范围（Android 9–17，API ")
+                        .append(Compat.SDK_MIN).append("–").append(Compat.SDK_TESTED).append("）");
             }
 
             return sb.length() == 0 ? null : sb.toString();
@@ -1005,10 +1297,16 @@ final class SettingsPanel {
         }
     }
 
+    /** 选好友列表上限：多选对话框一次塞几百项没法用，先取前 N 个（按昵称排序）。 */
+    private static final int PICK_LIMIT = 200;
+
     private static void pickFriends(final Activity host, final String labelName,
                                     final java.util.List<String[]> friends) {
         try {
-            final int m = friends.size();
+            final int m = Math.min(friends.size(), PICK_LIMIT);
+            if (friends.size() > m) {
+                toast(host, "好友较多，只列前 " + PICK_LIMIT + " 个（可在微信里先建小号标签再批量）");
+            }
             final String[] names = new String[m];
             for (int i = 0; i < m; i++) names[i] = friends.get(i)[1];
             final boolean[] checked = new boolean[m];
@@ -1041,9 +1339,13 @@ final class SettingsPanel {
             toast(host, "没选中好友");
             return;
         }
-        final int total = sel;
-        toast(host, "开始为 " + total + " 个好友打标签，稍候…");
-        new Thread(new Runnable() {
+        // v1.7.24 行为降噪：这是**打到服务器的批量操作**，是这批功能里最像"营销号"的一条。
+        // 单次封顶 + 每日封顶 + 随机间隔，宁可慢，也不要把账号做成一条直线。
+        final int cap = Safe.low() ? 10 : 30;
+        final int total = Math.min(sel, cap);
+        toast(host, "开始为 " + total + " 个好友打标签"
+                + (sel > cap ? "（单次上限 " + cap + "，其余请分批）" : "") + "，稍候…");
+        Veil.thread(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -1054,18 +1356,28 @@ final class SettingsPanel {
                         return;
                     }
                     int ok = 0;
-                    for (int i = 0; i < friends.size(); i++) {
+                    int done = 0;
+                    for (int i = 0; i < checked.length; i++) {
                         if (!checked[i]) continue;
+                        if (done >= cap) break;
+                        if (!Safe.allow("batch", 700L, 300)) {       // 每日/间隔闸门
+                            toastMain(host, "已达批量标签的节奏上限，剩下的请明天再打（低风险模式更严格）");
+                            break;
+                        }
                         if (BatchLabel.addLabel(friends.get(i)[0], labelName)) ok++;
-                        try { Thread.sleep(500); } catch (Throwable ignored) { }
+                        done++;
+                        try {
+                            // 固定 500ms 是最容易被识别的节奏：抖到 700~1600ms
+                            Thread.sleep(700L + (long) (Math.random() * 900L));
+                        } catch (Throwable ignored) {
+                        }
                     }
-                    final int done = ok;
-                    toastMain(host, "已为 " + done + "/" + total + " 个好友打上「" + labelName + "」");
+                    toastMain(host, "已为 " + ok + "/" + total + " 个好友打上「" + labelName + "」");
                 } catch (Throwable t) {
                     toastMain(host, "批量打标签失败：" + t.getClass().getSimpleName());
                 }
             }
-        }, "bl-" + Integer.toHexString((int) (System.nanoTime() & 0xFFF))).start();
+        }).start();
     }
 
     private static void toastMain(final Activity host, final String s) {
@@ -1283,8 +1595,13 @@ final class SettingsPanel {
     /** 面板在微信进程里跑，ctx.getPackageName() 是微信 —— 要显式问模块自己那一版。 */
     private static String version(Context ctx) {
         try {
-            return ctx.getPackageManager()
-                    .getPackageInfo("io.github.lex0m.lexin", 0).versionName;
+            Veil.enter();        // 隐蔽开着时，自己的包查询要放行（否则永远显示兜底版本号）
+            try {
+                return ctx.getPackageManager()
+                        .getPackageInfo(Veil.PKG, 0).versionName;
+            } finally {
+                Veil.exit();
+            }
         } catch (Throwable t) {
             return MODULE_VERSION;
         }
@@ -1293,9 +1610,62 @@ final class SettingsPanel {
     /** 取不到包信息时的兜底（与 AndroidManifest 的 versionName 保持一致，单一来源 = Features）。 */
     private static final String MODULE_VERSION = Features.MODULE_VERSION;
 
+    /** 检测面摘要：一行能看懂"现在还剩哪些口子"。 */
+    private static String detectiveSummary() {
+        try {
+            int veil = Probe.armed("环境隐蔽");
+            String base = "隐蔽 " + veil + " 处 · 栈/线程/包/文件/键 已接管";
+            return Veil.ownPrefixOk() ? base : base + "（前缀未识别，栈清洗可能无效）";
+        } catch (Throwable t) {
+            return "读不到（" + t.getClass().getSimpleName() + "）";
+        }
+    }
+
+    /** 检测面明细：逐条说清楚拦了什么、没拦什么。 */
+    private static String detectiveDetail() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("已接管：\n");
+        sb.append("· 栈帧：Throwable.getStackTrace / Thread.getStackTrace / getAllStackTraces\n");
+        sb.append("· 线程：模块线程一律用线程池式名字，不再出现模块前缀\n");
+        sb.append("· 包名：getInstalledPackages / getInstalledApplications / getPackageInfo / getApplicationInfo\n");
+        sb.append("· 文件/键：模块落过的文件与宿主 prefs 键在枚举时被摘掉\n");
+        sb.append("· 探针：栈帧自检（TinkerCrashProtect）、Tinker 反制链、extra check 列表\n\n");
+        sb.append("不在控制范围：\n");
+        sb.append("· 框架自身的注入痕迹（/proc/self/maps、Xposed/LSPosed 组件）\n");
+        sb.append("· native 层自查（Matrix 的 so 校验）—— 模块改不了\n");
+        sb.append("· 服务器侧行为风控（批量操作、异常频率）—— 只能靠降噪闸门").append("\n");
+        sb.append("\n当前状态：").append(Status.note("环境隐蔽"));
+        sb.append("\n配置版本：").append(Storage.rev());
+        return sb.toString();
+    }
+
+    /** 统一的长文本弹窗（可滚动）。 */
+    private static void showText(Activity host, String title, String body) {
+        try {
+            android.widget.ScrollView sv = new android.widget.ScrollView(host);
+            TextView tv = new TextView(host);
+            tv.setText(body);
+            tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            tv.setTextColor(Ui.TEXT);
+            tv.setLineSpacing(Ui.dp(host, 3), 1.05f);
+            int pad = Ui.dp(host, 16);
+            tv.setPadding(pad, pad, pad, pad);
+            sv.addView(tv);
+            new android.app.AlertDialog.Builder(host)
+                    .setTitle(title)
+                    .setView(sv)
+                    .setPositiveButton("知道了", null)
+                    .show();
+        } catch (Throwable ignored) {
+            toast(host, title);
+        }
+    }
+
     private static void toast(Context ctx, String s) {
         try {
-            Toast.makeText(ctx, s, Toast.LENGTH_LONG).show();
+            // v1.7.27：LENGTH_LONG 会盖住输入栏两秒，手机上很挡；改成 SHORT。
+            // 长结论（配置没落盘之类）仍然完整输出，只是停留时间短一点。
+            Toast.makeText(ctx, s, Toast.LENGTH_SHORT).show();
         } catch (Throwable ignored) {
             // 忽略
         }

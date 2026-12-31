@@ -33,45 +33,85 @@ public class CfgReceiver extends BroadcastReceiver {
             if (context == null || intent == null) return;
             String a = intent.getAction();
             if (a == null) return;
-            Storage.init(context);
-            if (CfgBus.REQ.equals(a)) {
-                if (!Sig.ok(a, intent.getStringExtra(CfgBus.EXTRA_SIG))) return;   // 只认本包私钥
-                CfgBus.pushAll(context, Storage.snapshot());
-            } else if (CfgBus.PUT.equals(a)) {
-                String k = intent.getStringExtra(CfgBus.EXTRA_KEY);
-                String v = intent.getStringExtra(CfgBus.EXTRA_VAL);
-                if (k == null || v == null) return;
-                if (!Sig.ok(a + "|" + k + "|" + v, intent.getStringExtra(CfgBus.EXTRA_SIG))) return;
-                Storage.putEncoded(k, v);
-                CfgBus.pushAll(context, Storage.snapshot());
-            } else if (CfgBus.VOICE_REQ.equals(a)) {
-                // ── 语音转 MP3（v1.7 零界面链路）──
-                byte[] silk = intent.getByteArrayExtra(CfgBus.EXTRA_BYTES);
-                final String name = intent.getStringExtra(CfgBus.EXTRA_NAME);
-                final int kbps = intent.getIntExtra(CfgBus.EXTRA_KBPS, 48);
-                String nm = name == null ? "voice" : name;
-                // ★ 诊断模式下的自测通道：`am broadcast` 没法传 byte[]，只给 base64。
-                //   只在诊断日志打开时生效；发布状态（诊断关）一律要求带 MAC 的 byte[]。
-                boolean testMode = false;
-                if (silk == null) {
+            // v1.7.32：先验签、再产生任何副作用。以前任意 App 发一条同名广播
+            // （action 是短串，容易撞/被猜）也会拉起 Storage.init 与信箱监听、
+            // 起后台线程扫目录。未通过校验的广播直接丢弃，不初始化、不装监听。
+            final boolean isReq = CfgBus.REQ.equals(a);
+            final boolean isPut = CfgBus.PUT.equals(a);
+            final boolean isPutAll = CfgBus.PUT_ALL.equals(a);
+            final boolean isVoice = CfgBus.VOICE_REQ.equals(a);
+            final boolean isStatus = CfgBus.STATUS.equals(a);
+            if (!isReq && !isPut && !isPutAll && !isVoice && !isStatus) return;
+
+            String voiceName = null;
+            byte[] voiceBytes = null;
+            int voiceKbps = 48;
+            boolean testMode = false;
+            String putKey = null, putVal = null;
+            java.util.ArrayList<String> putAll = null;
+            String statusText = null;
+
+            if (isReq) {
+                if (!Sig.ok(a, intent.getStringExtra(CfgBus.EXTRA_SIG))) return;
+            } else if (isPut) {
+                putKey = intent.getStringExtra(CfgBus.EXTRA_KEY);
+                putVal = intent.getStringExtra(CfgBus.EXTRA_VAL);
+                if (putKey == null || putVal == null) return;
+                if (!Sig.ok(a + "|" + putKey + "|" + putVal,
+                        intent.getStringExtra(CfgBus.EXTRA_SIG))) return;
+            } else if (isPutAll) {
+                putAll = intent.getStringArrayListExtra(CfgBus.EXTRA_KV);
+                if (putAll == null || putAll.isEmpty()) return;
+                if (!Sig.ok(CfgBus.payloadAll(putAll),
+                        intent.getStringExtra(CfgBus.EXTRA_SIG))) return;
+            } else if (isVoice) {
+                voiceBytes = intent.getByteArrayExtra(CfgBus.EXTRA_BYTES);
+                String n = intent.getStringExtra(CfgBus.EXTRA_NAME);
+                voiceName = n == null ? "voice" : n;
+                voiceKbps = intent.getIntExtra(CfgBus.EXTRA_KBPS, 48);
+                if (voiceBytes == null) {
                     try {
                         if (Log.runtimeOn()) {
                             String b64 = intent.getStringExtra("yb");
                             if (b64 != null && !b64.isEmpty()) {
-                                silk = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP);
+                                voiceBytes = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP);
                                 testMode = true;
                             }
                         }
                     } catch (Throwable ignored) {
                     }
                 }
-                if (!testMode && !Sig.ok(CfgBus.VOICE_REQ + "|" + nm + "|" + kbps + "|"
-                        + (silk == null ? 0 : silk.length), intent.getStringExtra(CfgBus.EXTRA_SIG))) return;
-                if (silk == null || silk.length == 0) return;
+                if (!testMode && !Sig.ok(CfgBus.VOICE_REQ + "|" + voiceName + "|" + voiceKbps + "|"
+                        + (voiceBytes == null ? 0 : voiceBytes.length),
+                        intent.getStringExtra(CfgBus.EXTRA_SIG))) return;
+                if (voiceBytes == null || voiceBytes.length == 0) return;
+            } else { // isStatus
+                statusText = intent.getStringExtra(CfgBus.EXTRA_VAL);
+                if (statusText == null || statusText.isEmpty()) return;
+                if (!Sig.ok(a + "|" + statusText,
+                        intent.getStringExtra(CfgBus.EXTRA_SIG))) return;
+            }
+
+            Storage.init(context);
+            // v1.7.27：这条广播已经把模块进程拉起来了 —— 顺手把信箱监听装上，
+            // 免得多一次冷启动（进程随后被回收也不影响已处理的文件）。
+            try { WorkDirWatcher.install(context); } catch (Throwable ignored) { }
+            if (CfgBus.REQ.equals(a)) {
+                CfgBus.pushAll(context, Storage.snapshot());
+            } else if (CfgBus.PUT.equals(a)) {
+                Storage.putEncoded(putKey, putVal);
+                CfgBus.pushAll(context, Storage.snapshot());
+            } else if (CfgBus.PUT_ALL.equals(a)) {
+                // v1.7.24：宿主侧"整份推回"（启动收敛 / 纠偏）。一条广播落一整套，不逐项刷盘。
+                Storage.applyBulkEncoded(putAll);
+                CfgBus.pushAll(context, Storage.snapshot());
+            } else if (CfgBus.VOICE_REQ.equals(a)) {
+                // ── 语音转 MP3（v1.7 零界面链路）──
                 final Context app = context.getApplicationContext() == null
                         ? context : context.getApplicationContext();
-                // 匿名内部类要 effectively-final：上面的 silk 是可赋值的（测试通道会重置它）
-                final byte[] data = silk;
+                final byte[] data = voiceBytes;
+                final String nm = voiceName;
+                final int kbps = voiceKbps;
                 final PendingResult pr = goAsync();
                 EXPORT.execute(new Runnable() {
                     @Override
@@ -89,7 +129,7 @@ public class CfgReceiver extends BroadcastReceiver {
                             Log.a("voice-export: " + payload);
                         } catch (Throwable t) {
                             try {
-                                CfgBus.pushVoiceResult(app, "err|" + t.getClass().getSimpleName() + "|-|-");
+                            CfgBus.pushVoiceResult(app, "err|" + t.getClass().getSimpleName() + "|-|-");
                             } catch (Throwable ignored) {
                             }
                         } finally {
@@ -99,17 +139,7 @@ public class CfgReceiver extends BroadcastReceiver {
                 });
             } else if (CfgBus.STATUS.equals(a)) {
                 // 微信侧推来的适配状态：原样落盘，面板读的时候零解析
-                String s = intent.getStringExtra(CfgBus.EXTRA_VAL);
-                if (s == null || s.isEmpty()) return;
-                if (!Sig.ok(a + "|" + s, intent.getStringExtra(CfgBus.EXTRA_SIG))) return;
-                java.io.File f = new java.io.File(context.getFilesDir(), "status.txt");
-                java.io.FileOutputStream fo = new java.io.FileOutputStream(f);
-                try {
-                    fo.write(s.getBytes("UTF-8"));
-                    fo.flush();
-                } finally {
-                    fo.close();
-                }
+                BgProvider.writeStatus(context, statusText);
             }
         } catch (Throwable ignored) {
             // 接收器里绝不抛：抛出去会让系统判成 ANR

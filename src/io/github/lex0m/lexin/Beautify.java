@@ -236,8 +236,13 @@ final class Beautify {
 
     // ── install ───────────────────────────────────────────────────────────────
 
+    /** v1.7.24：同一代加载器只挂一次（热生效 / 配置补装会重复调用）。 */
+    private static volatile int installedEpoch = -1;
+
     static void install() throws Throwable {
         if (!Storage.on(Storage.K_THEME, false)) return;
+        if (installedEpoch == Features.epoch()) return;
+        installedEpoch = Features.epoch();
         prewarm();
         // 启动时不再写版本标记文件——它会在微信目录里留一个以模块命名的文件，等于指纹；标记只留在代码里。
         int n = 0;
@@ -507,10 +512,8 @@ final class Beautify {
             try {
                 StringBuilder sb = new StringBuilder();
                 dumpTree(decor, 0, sb);
-                java.io.FileWriter w = new java.io.FileWriter(
-                        new File(decor.getContext().getFilesDir(), "tree.txt"), false);
-                w.write(sb.toString());
-                w.close();
+                // v1.7.31：只进内存日志，绝不写微信自己的 files/（tree.txt 曾是最明显的痕迹）。
+                Log.d(T + "tree dump bytes=" + sb.length());
             } catch (Throwable ignored) {
                 // 仅测量
             }
@@ -649,13 +652,7 @@ final class Beautify {
                     .append("  frame=").append(seq)
                     .append('\n');
             dumpTree(list, 0, sb);
-            String n = list.getClass().getSimpleName().replace('.', '_');
-            File f = new File(list.getContext().getFilesDir(),
-                    "L" + (seq < 10 ? "0" : "") + seq + "-" + n
-                            + "-" + list.getWidth() + "x" + list.getHeight() + ".txt");
-            java.io.FileWriter w = new java.io.FileWriter(f, false);
-            w.write(sb.toString());
-            w.close();
+            Log.d(T + "list dump " + seq + " bytes=" + sb.length());
         } catch (Throwable ignored) {
             // 仅测量
         }
@@ -839,17 +836,20 @@ final class Beautify {
                     + "|" + Storage.str(K_CARD_REV, "");
             if (key.equals(imgCardKey)) return imgCard;
 
-            Bitmap src = null;
+            // v1.7.31：provider（forceQueryable）是主路径；旧微信 files/.card.dat 只作只读兜底，
+            // 一旦 provider 成功就把旧文件删掉，避免微信目录里长期留图。
+            Bitmap src = decodeCardFromProvider(null);
+            File legacyCard = null;
             try {
-                // 面板跑在微信进程里、provider 被包可见性封死时会写这个降级文件，优先级最高
-                File legacy = new File(Features.app.getFilesDir(), CARD_FILE);
-                if (legacy.isFile() && legacy.length() > 0) {
-                    src = BitmapFactory.decodeFile(legacy.getAbsolutePath());
+                legacyCard = new File(Features.app.getFilesDir(), CARD_FILE);
+                if (src == null && legacyCard.isFile() && legacyCard.length() > 0) {
+                    src = BitmapFactory.decodeFile(legacyCard.getAbsolutePath());
+                } else if (src != null && legacyCard.isFile()) {
+                    legacyCard.delete();
                 }
             } catch (Throwable ignored) {
-                // 读不到就走 provider
+                // 读不到就用 provider 的结果
             }
-            if (src == null) src = decodeCardFromProvider(null);
             if (src == null) {
                 imgCard = null;          // 记下 key：这一版参数确实没图，别每行都重试解码
                 imgCardKey = key;
@@ -892,20 +892,19 @@ final class Beautify {
             // v1.5：背景图只在模块侧存一份，微信进程**不落盘**。
             // 老版本会在微信 files/ 里留一张 .bg.dat（实测 1,436,042 B），那是最好抓的痕迹之一。
             // 兼容：微信目录里若还有老文件，读一次就删掉，之后走 provider 纯内存解码。
-            Bitmap src = null;
+            // v1.7.31：provider 是主路径。旧微信 files/.bg.dat 只作只读兜底；
+            // provider 成功时把旧文件删掉（迁移由 Storage.migrateLegacyHostFiles 兜着）。
+            Bitmap src = decodeFromProvider(opts);
             try {
                 File legacy = new File(dir, BG_FILE);
-                if (legacy.isFile() && legacy.length() > 0) {
+                if (src == null && legacy.isFile() && legacy.length() > 0) {
                     src = BitmapFactory.decodeFile(legacy.getAbsolutePath(), opts);
-                    // 本地文件是**主路径**，不再往上搬：微信 targetSdk 34 + 没有
-                    // QUERY_ALL_PACKAGES，解析不到模块 provider 的 authority，
-                    // 搬移必然失败。以前失败也照样 delete() ⇒ 用户的背景图直接没了。
-                    // 现在：读得到就用，文件留在微信自己的 files/ 里（点号开头，不进相册）。
+                } else if (src != null && legacy.isFile()) {
+                    legacy.delete();
                 }
             } catch (Throwable ignored) {
-                // 老文件读不出来就走 provider
+                // 读不到就用 provider 的结果
             }
-            if (src == null) src = decodeFromProvider(opts);
             if (src == null) return false;
 
             Bitmap cropped = cropPercent(src, Storage.num(K_BG_CX, 0), Storage.num(K_BG_CY, 0),
@@ -1534,11 +1533,7 @@ final class Beautify {
                     .append("  ").append(root.getWidth()).append('x').append(root.getHeight())
                     .append("  frame=").append(seq).append('\n');
             dumpTree(root, 0, sb);
-            File f = new File(root.getContext().getFilesDir(),
-                    "P" + (seq < 10 ? "0" : "") + seq + "-page.txt");
-            java.io.FileWriter w = new java.io.FileWriter(f, false);
-            w.write(sb.toString());
-            w.close();
+            Log.d(T + "page dump " + seq + " bytes=" + sb.length());
         } catch (Throwable ignored) {
             // 仅测量
         }

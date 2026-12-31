@@ -47,38 +47,100 @@ final class Diagnosis {
     /** 导出；返回落盘路径或 null（失败只写日志，不打扰用户）。 */
     static String export(Context ctx) {
         if (ctx == null) return null;
-        File tmp = null;
+        byte[] data = null;
         try {
             String name = "lexin-diag-" + stamp() + ".zip";
-            tmp = new File(ctx.getCacheDir(), name);
-            ZipOutputStream z = new ZipOutputStream(
-                    new BufferedOutputStream(new FileOutputStream(tmp)));
+            // v1.7.31：诊断包先在内存里生成，绝不在微信进程的 cache/files 里落地
+            // （以前写到 ctx.getCacheDir()，宿主进程导出时等于把配置/日志放进微信目录）。
+            java.io.ByteArrayOutputStream bo =
+                    new java.io.ByteArrayOutputStream(128 * 1024);
+            ZipOutputStream z = new ZipOutputStream(new BufferedOutputStream(bo));
             try {
+                Log.d(T + "stage info");
                 put(z, "info.txt", info(ctx));
+                Log.d(T + "stage env");
+                put(z, "env.txt", Env.report());
+                Log.d(T + "stage cfg");
                 put(z, "cfg.txt", cfg());
+                Log.d(T + "stage anchors");
                 put(z, "anchors.txt", anchors());
+                Log.d(T + "stage status");
                 String st = statusText(ctx);
                 if (st != null) put(z, "status.txt", st);
+                Log.d(T + "stage log");
                 put(z, "log.txt", Log.dumpRing());
+                Log.d(T + "stage stealth");
+                put(z, "stealth.txt", stealth(ctx));
+                Log.d(T + "stage threads");
                 put(z, "threads.txt", threads());
+                Log.d(T + "stage files");
                 put(z, "files.txt", files(ctx));
+                Log.d(T + "stage dumps");
                 putDumps(z, ctx);
             } finally {
                 z.close();
             }
-            String where = publish(ctx, tmp, name);
-            Log.d(T + "exported -> " + where + " (" + tmp.length() + "B)");
+            data = bo.toByteArray();
+            Log.d(T + "stage publish " + data.length + "B");
+            String where = publish(ctx, data, name);
+            Log.d(T + "exported -> " + where + " (" + data.length + "B)");
             return where;
         } catch (Throwable t) {
             Log.d(T + "export failed: " + t.getClass().getSimpleName()
                     + " " + t.getMessage());
+            // v1.7.31：宿主进程里不再往微信自己的 files/ 写任何兜底文件；
+            // 内存包仍在 data 里，publish 失败就返回 null 让 UI 提示。
             return null;
-        } finally {
-            try { if (tmp != null) tmp.delete(); } catch (Throwable ignored) { }
         }
     }
 
     // ── 收集 ─────────────────────────────────────────────────────────────────
+
+    /**
+     * 隐蔽面与配置一致性快照（v1.7.24）。
+     *
+     * 现场排查最缺的两件事：① 用户到底开了什么（cfg.txt 有，但没版本号就分不清"面板写进去了没有"）；
+     * ② 隐蔽项到底拦上了几个（面板上只显示一处总数字）。这里逐条落到文本，省得靠猜。
+     */
+    private static String stealth(Context ctx) {
+        StringBuilder sb = new StringBuilder(1024);
+        sb.append("# 隐蔽面（v").append(Features.MODULE_VERSION).append("）\n");
+        sb.append("配置版本: ").append(Storage.rev()).append('\n');
+        if (Storage.isHostSide()) {
+            sb.append("环境隐蔽: ").append(Status.state("环境隐蔽"))
+                    .append(" armed=").append(Probe.armed("环境隐蔽"))
+                    .append(" hits=").append(Probe.hits("环境隐蔽")).append('\n');
+            sb.append("备注: ").append(Status.note("环境隐蔽")).append('\n');
+            sb.append("模块前缀识别: ").append(Veil.ownPrefixOk() ? "ok" : "FAILED").append('\n');
+            sb.append("低风险模式: ").append(Safe.low()).append('\n');
+            sb.append("配置通道: ").append(Storage.channelReport()).append('\n');
+            sb.append("隐蔽挂载: ").append(Veil.armedCount()).append('\n');
+            sb.append("降噪用量: 语音 ").append(Safe.report("voice", 2500L, 150))
+                    .append(" · 原图 ").append(Safe.report("orig", 1500L, 400))
+                    .append(" · 批量 ").append(Safe.report("batch", 700L, 300)).append('\n');
+        } else {
+            // 模块进程不安装任何 hook，宿主侧指标只能来自 status.txt（最近一次推送）。
+            // 以前这里直接打印 Veil.ownPrefixOk()=false → "模块前缀识别: FAILED"，
+            // 把正常的跨进程差异误报成故障（2026-12-15/19 两份诊断包都是这样）。
+            String st = statusText(ctx);
+            String env = statusRow(st, "环境隐蔽");
+            String hook = statusRow(st, "hook 活性");
+            sb.append("环境隐蔽: ").append(env == null
+                    ? "未知（status.txt 尚未生成，先在微信内打开面板）" : env).append('\n');
+            sb.append("hook 活性: ").append(hook == null
+                    ? "未知（status.txt 尚未生成）" : hook).append('\n');
+            sb.append("模块前缀识别: 宿主进程内解析（模块进程不安装 hook，不适用）\n");
+            sb.append("低风险模式: 仅宿主进程统计\n");
+            sb.append("配置通道: 模块进程不适用；宿主通道在 status.txt / 面板「配置通道」\n");
+            sb.append("隐蔽挂载: 仅宿主进程统计（见上方 hook 活性）\n");
+            sb.append("降噪用量: 仅宿主进程统计\n");
+        }
+        sb.append("\n# 落盘痕迹（Veil 登记的）\n");
+        for (String name : Veil.artifactNames()) sb.append(name).append('\n');
+        sb.append("\n# 隐藏的 prefs 键\n");
+        for (String k : Veil.hiddenKeys()) sb.append(k).append('\n');
+        return sb.toString();
+    }
 
     private static String info(Context ctx) {
         StringBuilder sb = new StringBuilder(2048);
@@ -236,12 +298,24 @@ final class Diagnosis {
     private static String files(Context ctx) {
         StringBuilder sb = new StringBuilder(1024);
         try {
-            sb.append("# 应用私有目录\n");
-            list(sb, ctx.getFilesDir(), 0);
-            File cache = ctx.getCacheDir();
-            sb.append("\n# cache 文件数: ")
-                    .append(cache != null && cache.list() != null ? cache.list().length : 0)
-                    .append('\n');
+            if (Storage.isHostSide()) {
+                // 宿主进程是微信：绝不枚举微信私有目录（诊断包会被发出去）。
+                sb.append("# 微信进程侧（不枚举微信目录；仅检查本模块留下的旧件）\n");
+                File files = ctx.getFilesDir();
+                String[] known = {".bg.dat", ".card.dat", "tree.txt", ".lexin"};
+                for (String n : known) {
+                    File f = new File(files, n);
+                    if (f.exists()) sb.append("[F] ").append(n)
+                            .append("  ").append(f.length()).append("B\n");
+                }
+            } else {
+                sb.append("# 应用私有目录\n");
+                list(sb, ctx.getFilesDir(), 0);
+                File cache = ctx.getCacheDir();
+                sb.append("\n# cache 文件数: ")
+                        .append(cache != null && cache.list() != null ? cache.list().length : 0)
+                        .append('\n');
+            }
             sb.append("\n# Download/").append(ROOT).append(" 目录\n");
             File pub = new File(Environment.getExternalStoragePublicDirectory(
                     Environment.DIRECTORY_DOWNLOADS), ROOT);
@@ -290,7 +364,7 @@ final class Diagnosis {
 
     // ── 落盘 ─────────────────────────────────────────────────────────────────
 
-    private static String publish(Context ctx, File zip, String name) throws Exception {
+    private static String publish(Context ctx, byte[] zip, String name) throws Exception {
         if (Build.VERSION.SDK_INT >= 29) {
             Uri uri = null;
             try {
@@ -318,33 +392,64 @@ final class Diagnosis {
             if (uri != null) {
                 try { ctx.getContentResolver().delete(uri, null, null); } catch (Throwable ignored) { }
             }
-        }
-        // 模块进程（有 MANAGE_EXTERNAL_STORAGE）与 Android 9 走这条
-        try {
-            File dir = new File(Environment.getExternalStoragePublicDirectory(
-                    Environment.DIRECTORY_DOWNLOADS), ROOT + "/" + SUB);
-            if (dir.isDirectory() || dir.mkdirs()) {
-                File out = new File(dir, name);
-                FileOutputStream os = new FileOutputStream(out);
-                try {
-                    copy(zip, os);
-                } finally {
-                    os.close();
+            // v1.7.27 兜底一：个别 ROM 的 MediaStore 不认 RELATIVE_PATH，
+            // 去掉路径再试一次 —— 落到公共 Download 根目录，用户一定能找到。
+            try {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+                Uri plain = ctx.getContentResolver().insert(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                if (plain != null) {
+                    OutputStream os = ctx.getContentResolver().openOutputStream(plain);
+                    if (os != null) {
+                        copy(zip, os);
+                        os.close();
+                        return "Download/" + name;
+                    }
                 }
-                return "Download/" + ROOT + "/" + SUB + "/" + name;
+            } catch (Throwable t) {
+                Log.d(T + "mediastore(plain) failed: " + t.getClass().getSimpleName());
             }
-        } catch (Throwable t) {
-            Log.d(T + "public dir failed: " + t.getClass().getSimpleName());
         }
-        // 最后一道：私有目录（用户能从文件管理器看到 Android/data）
-        File fallback = new File(ctx.getFilesDir(), name);
-        FileOutputStream os = new FileOutputStream(fallback);
-        try {
-            copy(zip, os);
-        } finally {
-            os.close();
+        // 只有模块自己的进程（有 MANAGE_EXTERNAL_STORAGE）才直接写公共目录；
+        // 宿主进程（微信）到此为止，不往微信目录写任何文件。
+        if (!Storage.isHostSide()) {
+            try {
+                File dir = new File(Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS), ROOT + "/" + SUB);
+                if (dir.isDirectory() || dir.mkdirs()) {
+                    File out = new File(dir, name);
+                    FileOutputStream os = new FileOutputStream(out);
+                    try {
+                        copy(zip, os);
+                    } finally {
+                        os.close();
+                    }
+                    return "Download/" + ROOT + "/" + SUB + "/" + name;
+                }
+            } catch (Throwable t) {
+                Log.d(T + "public dir failed: " + t.getClass().getSimpleName());
+            }
+            // 模块进程的最后一道：自己的外部目录（非微信目录）
+            try {
+                File dir = ctx.getExternalFilesDir("导出");
+                if (dir == null) dir = new File(ctx.getFilesDir(), "导出");
+                if (dir.isDirectory() || dir.mkdirs()) {
+                    File out = new File(dir, name);
+                    FileOutputStream os = new FileOutputStream(out);
+                    try {
+                        copy(zip, os);
+                    } finally {
+                        os.close();
+                    }
+                    return out.getAbsolutePath();
+                }
+            } catch (Throwable t) {
+                Log.d(T + "module fallback failed: " + t.getClass().getSimpleName());
+            }
         }
-        return fallback.getAbsolutePath();
+        return null;
     }
 
     // ── 小工具 ───────────────────────────────────────────────────────────────
@@ -371,16 +476,18 @@ final class Diagnosis {
         }
     }
 
-    private static void copy(File src, OutputStream os) throws Exception {
-        FileInputStream in = new FileInputStream(src);
-        try {
-            byte[] buf = new byte[16384];
-            int n;
-            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-            os.flush();
-        } finally {
-            in.close();
+    private static void copy(byte[] src, OutputStream os) throws Exception {
+        os.write(src);
+        os.flush();
+    }
+
+    /** 从 status.txt 的行里取一个字段（key=state|armed=..|hits=..）。 */
+    private static String statusRow(String status, String key) {
+        if (status == null || status.isEmpty() || key == null) return null;
+        for (String line : status.split("\n")) {
+            if (line.startsWith(key + "=")) return line;
         }
+        return null;
     }
 
     private static boolean isMasked(String key) {

@@ -34,25 +34,124 @@ final class SnsGuard {
     };
 
     static void install() {
+        if (Once.done("sns", Features.epoch())) return;
         int n = 0;
-        n += hook(Anchors.SNS_DB, "A", 2);
-        n += hook(Anchors.SNS_DB2, "H", 3);
-        Status.armed("朋友圈保留", n);
-        Status.note("朋友圈保留", n > 0 ? "只拦朋友圈表上的 DELETE，其它 SQL 原样放行"
-                : "当前微信版本未适配");
-        Log.d(T + "armed=" + n);
+        n += hook(Anchors.SNS_DB, 2);
+        n += hook(Anchors.SNS_DB2, 3);
+        // v1.7.24 兜底：锚点缺失的版本（如 8.0.72 的 sns_db/sns_db2 在表里就没有）以前直接判"未适配"，
+        // 功能等于没有。这里退到**框架 SQLite 层**：只拦目标表是朋友圈那四张的 DELETE，
+        // 判据和锚点路径完全一样（看 SQL 文本），其它语句原样放行。
+        int fb = 0;
+        if (n == 0) {
+            fb = sqliteFallback();
+            if (fb > 0) Once.mark("sns", Features.epoch());
+        }
+        int armed = n + fb;
+        Status.armed("朋友圈保留", armed);
+        Status.note("朋友圈保留", n > 0
+                ? "只拦朋友圈表上的 DELETE，其它 SQL 原样放行"
+                : (fb > 0 ? "兜底模式：在框架 SQLite 层拦朋友圈 DELETE（锚点缺失的版本）"
+                : "当前微信版本未适配"));
+        Log.d(T + "armed=" + n + " fallback=" + fb);
     }
 
-    /** 挂上槽位里所有类的同名 boolean 方法；SQL 不匹配就放行。 */
-    private static int hook(String slot, String methodName, int params) {
+    /**
+     * 框架层兜底（v1.7.24）。
+     *
+     * 挂 {@code SQLiteDatabase#execSQL(String...)} 与 {@code delete(String, String, String[])}，
+     * 用**同一套 SQL 文本判据**（{@link #isProtectedDelete}）决定放不放行。
+     *
+     * 为什么只在锚点缺失时才挂：这是框架热方法，挂上去本身多一分检测面；
+     * 锚点可用时用微信自己的 SQL 执行口，更隐蔽也更准。
+     */
+    private static int sqliteFallback() {
+        int n = 0;
+        String[] owners = {"com.tencent.wcdb.database.SQLiteDatabase",
+                "android.database.sqlite.SQLiteDatabase"};
+        for (String owner : owners) {
+            Class<?> db;
+            try {
+                db = Loaders.load(owner);
+            } catch (Throwable t) {
+                continue;
+            }
+            if (db == null) continue;
+            for (final Method m : db.getDeclaredMethods()) {
+                String name = m.getName();
+                Class<?>[] pt = m.getParameterTypes();
+                try {
+                    if ("execSQL".equals(name) && pt.length >= 1 && pt[0] == String.class) {
+                        m.setAccessible(true);
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam p) {
+                                try {
+                                    if (!Prefs.onDefault(Prefs.K_MOMENTS)) return;
+                                    if (p.args == null || p.args.length == 0) return;
+                                    if (!isProtectedDelete(p.args[0])) return;
+                                    Status.hit("朋友圈保留");
+                                    p.setResult(null);          // SQL 不执行 ⇒ 删除没发生
+                                    Log.d(T + "blocked execSQL delete (fallback)");
+                                } catch (Throwable ignored) {
+                                    // 有疑问就放行
+                                }
+                            }
+                        });
+                        n++;
+                    } else if ("delete".equals(name) && pt.length == 3 && pt[0] == String.class) {
+                        m.setAccessible(true);
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam p) {
+                                try {
+                                    if (!Prefs.onDefault(Prefs.K_MOMENTS)) return;
+                                    if (p.args == null || p.args.length == 0) return;
+                                    Object table = p.args[0];
+                                    if (!(table instanceof String)) return;
+                                    if (!isProtectedTable((String) table)) return;
+                                    Status.hit("朋友圈保留");
+                                    p.setResult(Integer.valueOf(0));   // 0 行被删
+                                    Log.d(T + "blocked delete(" + table + ") (fallback)");
+                                } catch (Throwable ignored) {
+                                    // 同上
+                                }
+                            }
+                        });
+                        n++;
+                    }
+                } catch (Throwable ignored) {
+                    // 下一个重载
+                }
+            }
+        }
+        Log.d(T + "sqlite fallback armed=" + n);
+        return n;
+    }
+
+    /** 表名判据（delete() 走的是表名，不是 SQL 文本）。 */
+    private static boolean isProtectedTable(String table) {
+        if (table == null) return false;
+        String t = table.trim().toUpperCase(Locale.ROOT);
+        for (String p : PROTECTED) if (t.contains(p)) return true;
+        return false;
+    }
+
+    /**
+     * 挂上槽位里所有类的 SQL 执行口；SQL 不匹配就放行。
+     *
+     * v1.7.31：方法名按版本变（8.0.80 是 A/H，8.0.81 变成 B/I），不再写死方法名，
+     * 改按「参数形状 + boolean 返回」认；槽位类本身由锚点表/自动扫描确定。
+     */
+    private static int hook(String slot, int params) {
         List<Class<?>> list = Anchors.all(slot);
         int hits = 0;
         for (final Class<?> c : list) {
             for (final Method m : c.getDeclaredMethods()) {
-                if (!methodName.equals(m.getName())) continue;
                 if (m.getReturnType() != boolean.class) continue;
                 if (m.getParameterCount() != params) continue;
-                if (m.getParameterTypes()[0] != String.class) continue;
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt[0] != String.class || pt[1] != String.class) continue;
+                if (params == 3 && pt[2] != Object[].class) continue;
                 try {
                     m.setAccessible(true);
                     XposedBridge.hookMethod(m, new XC_MethodHook() {

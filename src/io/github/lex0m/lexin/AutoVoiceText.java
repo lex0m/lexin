@@ -57,10 +57,11 @@ final class AutoVoiceText {
     private static volatile Method transformMethod;
 
     static void install() {
+        if (Once.done("voice", Features.epoch())) return;
         // v1.6 懒挂载：确认配置是关的就不挂（拿不到配置时维持旧行为，免得饿死用户开着的功能）
         if (Storage.confident() && !Prefs.onDefault(Prefs.K_VOICE_TEXT)) {
             Status.armed("自动语音转文字", 0);
-            Status.note("自动语音转文字", "未开启（默认关，开了重启微信才挂）");
+            Status.note("自动语音转文字", "未开启（默认关，打开开关即刻生效）");
             return;
         }
 
@@ -75,6 +76,7 @@ final class AutoVoiceText {
                 && cChattingAdapter != null && cApiManager != null) {
             ok = hookBind();
         }
+        if (ok) Once.mark("voice", Features.epoch());
         Status.set("自动语音转文字", ok);
         Status.note("自动语音转文字", ok
                 ? "收到语音自动调微信官方转文字"
@@ -137,6 +139,14 @@ final class AutoVoiceText {
         if (id == null || id == 0L) id = longField(msgInfo, "field_msgId");
         if (id == null || id == 0L) return;
         if (processed.put(id, Boolean.TRUE) != null) return;   // 已转
+
+        // v1.7.24 行为降噪：转文字是**打到微信服务器**的语音识别请求。
+        // 每条语音都立刻转，请求量和正常用户差一个量级（服务器侧最容易被判异常的特征之一）。
+        // 闸门：正常 2.5 秒一条 / 每天 150 条；低风险模式 7.5 秒 / 50 条。
+        if (!Safe.allow("voice", 2500L, 150)) {
+            Log.d(T + "skip by rate gate");
+            return;
+        }
 
         // 从 thisObject 拿聊天上下文 → 拿 apiManager → getApi(转文字组件接口) → 组件实例
         Object ctx = fieldOfType(p.thisObject, cChattingContext);

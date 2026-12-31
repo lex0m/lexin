@@ -56,7 +56,7 @@ final class ForwardPlus {
         try {
             return new java.io.File(Features.app.getDataDir(), "MicroMsg");
         } catch (Throwable t) {
-            return new java.io.File("/data/data/" + new String(Entry.HOST) + "/MicroMsg");
+            return new java.io.File("/data/data/" + new String(Veil.HOST) + "/MicroMsg");
         }
     }
 
@@ -80,6 +80,8 @@ final class ForwardPlus {
     private static volatile boolean armedOnce;
 
     static void install() {
+        // v1.7.24：同一代加载器上装过就返回（热生效会反复调用；换 loader 时 epoch 变，照旧重挂）
+        if (Once.done("fwd", Features.epoch())) return;
         // 第二次进来（换了运行时 ClassLoader 之后）只重挂微信类上的钩子；
         // 框架类（PopupWindow/Dialog）由 boot loader 定义，两次解析是同一个类，
         // 重复挂会让菜单项注入两遍。
@@ -102,6 +104,7 @@ final class ForwardPlus {
         int selectLimit = hookQuickSelect();
         int any = menuHits + popupHits + addHits + itemHits + selectHits + clickHits + selectLimit;
         boolean any2 = any > 0;
+        if (any2) Once.mark("fwd", Features.epoch());
         Status.set("转发增强", any2);
         Status.note("转发增强", any2
                 ? "弹窗 " + popupHits + " · 加项 " + addHits + " · 菜单 " + menuHits + " · 类型项 " + itemHits
@@ -455,7 +458,7 @@ final class ForwardPlus {
                 // 而 Xposed 蹦床类是单字符的 s / l（没有点）—— 一开始就被这条挡住了。
                 if (cn.indexOf('.') < 0) continue;
                 if (cn.startsWith("android.") || cn.startsWith("java.") || cn.startsWith("com.android.")
-                        || cn.startsWith("de.robv") || cn.startsWith("io.github.lex0m.lexin")
+                        || cn.startsWith("de.robv") || cn.startsWith(Veil.PKG)
                         || cn.startsWith("x.") || cn.startsWith("gxnix.") || cn.contains("XC_MethodHook")
                         || cn.contains("LSPosed") || cn.contains("sandhook")) continue;
                 if (knownBuilders.contains(cn)) return;              // 已经学过
@@ -1025,7 +1028,7 @@ final class ForwardPlus {
                     if (vf != null) {
                         boolean ok = launchConvert(vf, name);
                         toast(ok ? "正在导出语音…" : ("没能启动转码（"
-                                + (Compat.isRootless() ? "免 root 框架无独立模块进程" : "组件缺失") + "）"));
+                                + "组件未安装、不可达或受系统限制" + "）"));
                         return;
                     }
                 }
@@ -1381,21 +1384,15 @@ final class ForwardPlus {
 
     private static boolean launchConvert(java.io.File silk, String name) {
         try {
-            // ★ v1.7.22（免 root 自审）：LSPatch/NPatch 内嵌模式下模块**没有独立进程**，
-            //   ConvertActivity 这个组件在宿主清单里根本不存在 —— 以前会先去试 PendingIntent，
-            //   再试 startActivity，两条都抛，最后给用户一句含糊的"组件缺失"。
-            //   这里提前判掉，调用方拿到准确原因（面板里也已经写了该框架不支持转码）。
-            if (Compat.isRootless()) {
-                Log.d(T + "launchConvert: rootless framework（没有独立模块进程）");
-                return false;
-            }
+            // 框架标签不是组件能力：内嵌模式也可能另装模块 App。
+            // 显式启动并接住实际异常，不用宿主 PM 的可见性过滤作为否决条件。
             android.content.Context ctx = lastView == null ? null : lastView.getContext();
             if (ctx == null) {
                 Log.d(T + "launchConvert: 没有 context");
                 return false;
             }
             android.content.Intent ci = new android.content.Intent();
-            ci.setClassName("io.github.lex0m.lexin", "io.github.lex0m.lexin.ConvertActivity");
+            ci.setClassName(Veil.PKG, Veil.ACT_CONVERT);
             ci.putExtra("name", name);
             byte[] data = null;
             try {
@@ -1418,10 +1415,13 @@ final class ForwardPlus {
             //   而 PendingIntent 由 system_server 侧解析并触发 —— 绕开客户端这道过滤。
             boolean sent = false;
             try {
+                // v1.7.27：requestCode 以前写死 0x4C45 + FLAG_UPDATE_CURRENT —— 连续导出两条语音时
+                // 后一条会覆盖前一条的 extras（PendingIntent 视为同一个），转码的就是错的文件。
+                // 现在按文件名派生 requestCode，并去掉 UPDATE_CURRENT（不同文件天然不同）。
+                int req = 0x4C45 ^ (name == null ? 0 : name.hashCode());
                 android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
-                        ctx, 0x4C45, ci,
-                        android.app.PendingIntent.FLAG_IMMUTABLE
-                                | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
+                        ctx, req, ci,
+                        android.app.PendingIntent.FLAG_IMMUTABLE);
                 pi.send();
                 sent = true;
                 Log.d(T + "launchConvert: PendingIntent 已发出");
@@ -2435,7 +2435,7 @@ final class ForwardPlus {
                 //   Activity 只负责把字节递进模块进程，转码落盘统一走 VoiceExport。
                 boolean ok = launchConvert(vf, readField(msg, "field_imgPath"));
                 return ok ? "正在导出语音…" : ("没能启动转码（"
-                        + (Compat.isRootless() ? "免 root 框架无独立模块进程" : "组件缺失") + "）");
+                        + "组件未安装、不可达或受系统限制" + "）");
             }
 
             String content = readField(msg, "field_content");

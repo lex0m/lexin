@@ -47,14 +47,16 @@ final class Bridge {
     private static final long MIN_STAMP = 1700000000000L;
     private static volatile boolean pending = false;
     private static volatile boolean armed = false;
+    private static volatile boolean receiverArmed = false;
+    private static volatile boolean lifecycleArmed = false;
 
     /** 宿主进程里调一次：注册接收器 + 跟踪前台 activity。 */
     static void install(final Context app) {
-        if (armed) return;
+        if (receiverArmed && lifecycleArmed) return;
         // 注意：这里不再先置位。注册失败时保持 false，下次重试还有机会；
         // 先置位再注册会让一次偶发失败变成"永久没有面板桥"。
 
-        try {
+        if (!receiverArmed) try {
             BroadcastReceiver r = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
@@ -77,6 +79,7 @@ final class Bridge {
             } else {
                 app.registerReceiver(r, f);
             }
+            receiverArmed = true;
             Log.d(T + "receiver armed");
         } catch (Throwable t) {
             Log.d(T + "receiver failed: " + t.getClass().getSimpleName());
@@ -85,7 +88,7 @@ final class Bridge {
         // 记录前台 activity：只有 resumed 的那个才敢拿来 show Dialog。
         // v1.6：改用官方生命周期回调 —— 以前这里挂的是 framework 的 Activity.onResume/onPause，
         // 属于"全局可见、最容易扫到"的那一类 hook，收益却只是记一个当前 Activity。
-        try {
+        if (!lifecycleArmed) try {
             android.app.Application application = (android.app.Application) app;
             application.registerActivityLifecycleCallbacks(
                     new android.app.Application.ActivityLifecycleCallbacks() {
@@ -143,12 +146,13 @@ final class Bridge {
                         @Override public void onActivityStopped(Activity a) { }
                         @Override public void onActivitySaveInstanceState(Activity a, android.os.Bundle b) { }
                         @Override public void onActivityDestroyed(Activity a) { }
-                    });
+            });
+            lifecycleArmed = true;
             Log.d(T + "lifecycle armed");
         } catch (Throwable t) {
             Log.d(T + "lifecycle failed: " + t.getClass().getSimpleName());
         }
-        armed = true;
+        armed = receiverArmed && lifecycleArmed;
     }
 
     /** 收到"开面板"的请求：前台开着就立刻开，否则挂起。 */

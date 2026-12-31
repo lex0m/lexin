@@ -42,7 +42,7 @@ public class EntryPointActivity extends Activity {
         boolean sent = false;
         try {
             Intent i = new Intent(Bridge.ACTION);
-            i.setPackage(Entry.HOST);
+            i.setPackage(Veil.HOST);
             long stamp = System.currentTimeMillis();
             i.putExtra(EXTRA, stamp);
             i.putExtra(Sig.EXTRA, Sig.of(Bridge.ACTION + "|" + stamp));

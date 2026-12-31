@@ -80,15 +80,19 @@ public class BgProvider extends ContentProvider {
 
     private int hostUid() {
         int v = hostUid;
-        if (v != -2) return v;
+        if (v > 0) return v;
+        return resolveHostUid();
+    }
+
+    private int resolveHostUid() {
         try {
             Context c = getContext();
-            v = c == null ? -1 : c.getPackageManager().getPackageUid(Entry.HOST, 0);
+            int v = c == null ? -1 : c.getPackageManager().getPackageUid(Veil.HOST, 0);
+            if (v > 0) hostUid = v;
+            return v;
         } catch (Throwable t) {
-            v = -1;
+            return -1;
         }
-        hostUid = v;
-        return v;
     }
 
     private boolean trustedCaller() {
@@ -96,7 +100,11 @@ public class BgProvider extends ContentProvider {
             int uid = Binder.getCallingUid();
             if (uid == android.os.Process.myUid()) return true;
             int host = hostUid();
-            return host > 0 && uid == host;
+            if (host > 0 && uid == host) return true;
+            // 缓存里的微信 uid 可能已过期（微信卸载重装、分身切换、系统还原）。
+            // 不匹配时重新解析一次，不能靠陈旧的 -1/旧 uid 永久拒绝。
+            int fresh = resolveHostUid();
+            return fresh > 0 && uid == fresh;
         } catch (Throwable t) {
             return false;
         }
@@ -116,11 +124,23 @@ public class BgProvider extends ContentProvider {
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
         try {
-            android.util.Log.e("pb", "call " + method + " ctx=" + (getContext() != null));
-            if (getContext() == null || !trustedCaller()) { android.util.Log.e("pb", "denied uid=" + Binder.getCallingUid() + " host=" + hostUid()); return null; }
+            // v1.7.27：以前这里是两行**无条件** android.util.Log.e，并且 put() 里还打了
+            // "k=… v=…"（配置键与值）—— 发布版默认零日志的承诺被这两行破了。
+            // 现在只走模块自己的 Log.d（诊断开关打开才写），且不带键值。
+            Log.d("svc-provider: call " + method);
+            if (getContext() == null || !trustedCaller()) {
+                Log.d("svc-provider: denied uid=" + Binder.getCallingUid());
+                return null;
+            }
             Storage.init(getContext());
+            if ("ping".equals(method)) {
+                Bundle pong = new Bundle();
+                pong.putBoolean("ok", true);
+                return pong;
+            }
             if ("getAll".equals(method)) return getAll();
             if ("put".equals(method)) return put(extras);
+            if ("putAll".equals(method)) return putAll(extras);
             if ("pushStatus".equals(method)) return pushStatus(extras);
         } catch (Throwable ignored) {
             // 任何异常都不向上抛：调用方拿不到数据就回落默认值
@@ -143,38 +163,86 @@ public class BgProvider extends ContentProvider {
         if (in == null) return null;
         String k = in.getString(KEY_KEY);
         String v = in.getString(KEY_VAL);
-        android.util.Log.e("pb", "put k=" + k + " v=" + v);
+        Log.d("svc-provider: put");
         if (k == null || v == null) return null;
         Storage.putEncoded(k, v);
-        return null;
+        Bundle out = new Bundle();
+        out.putBoolean("ok", true);
+        return out;
+    }
+
+    /** 整份配置写入（v1.7.31）：宿主进程通过 provider 一次推回，成功后零广播。 */
+    private Bundle putAll(Bundle in) {
+        if (in == null) return null;
+        ArrayList<String> kv = in.getStringArrayList(KEY_KV);
+        Log.d("svc-provider: putAll");
+        if (kv == null || kv.isEmpty()) return null;
+        Storage.applyBulkEncoded(kv);
+        Bundle out = new Bundle();
+        out.putBoolean("ok", true);
+        return out;
     }
 
     private Bundle pushStatus(Bundle extras) {
         String text = extras == null ? "" : extras.getString("status", "");
         if (text == null || text.isEmpty()) return null;
-        java.io.FileWriter w = null;
-        try {
-            File f = new File(getContext().getFilesDir(), STATUS_FILE);
-            w = new java.io.FileWriter(f, false);
-            w.write(text);
-        } catch (Throwable ignored) {
-            // 状态推不过来不影响微信本身
-        } finally {
-            try { if (w != null) w.close(); } catch (Throwable ignored) { }
+        if (!writeStatus(getContext(), text)) return null;
+        Bundle out = new Bundle();
+        out.putBoolean("ok", true);
+        return out;
+    }
+
+    private static final Object STATUS_LOCK = new Object();
+
+    /** 原子写 status.txt（微信侧 provider 与广播接收器共用）。 */
+    static boolean writeStatus(Context ctx, String text) {
+        if (ctx == null || text == null || text.isEmpty()) return false;
+        synchronized (STATUS_LOCK) {
+            File dir = ctx.getFilesDir();
+            if (dir == null) return false;
+            File f = new File(dir, STATUS_FILE);
+            File tmp = new File(dir, STATUS_FILE + ".tmp");
+            java.io.FileOutputStream os = null;
+            try {
+                os = new java.io.FileOutputStream(tmp, false);
+                os.write(text.getBytes("UTF-8"));
+                os.flush();
+                try { os.getFD().sync(); } catch (Throwable ignored) { }
+                os.close();
+                os = null;
+                if (tmp.renameTo(f)) return true;
+                if (f.exists() && !f.delete()) return false;
+                return tmp.renameTo(f);
+            } catch (Throwable ignored) {
+                return false;
+            } finally {
+                try { if (os != null) os.close(); } catch (Throwable ignored) { }
+                try { if (tmp.exists()) tmp.delete(); } catch (Throwable ignored) { }
+            }
         }
-        return null;
     }
 
     /** 面板读微信进程推上来的状态文本（"功能=1\n功能=0\n"），没有返回空串。 */
     static String readStatus(Context ctx) {
         try {
-            File f = new File(ctx.getFilesDir(), STATUS_FILE);
-            if (!f.exists() || f.length() <= 0) return "";
-            byte[] b = new byte[(int) f.length()];
-            java.io.FileInputStream in = new java.io.FileInputStream(f);
-            int n = in.read(b);
-            in.close();
-            return n > 0 ? new String(b, 0, n, "UTF-8") : "";
+            synchronized (STATUS_LOCK) {
+                File f = new File(ctx.getFilesDir(), STATUS_FILE);
+                if (!f.exists() || f.length() <= 0) return "";
+                int len = (int) Math.min(f.length(), 256 * 1024L);
+                byte[] b = new byte[len];
+                java.io.FileInputStream in = new java.io.FileInputStream(f);
+                try {
+                    int off = 0;
+                    while (off < len) {
+                        int n = in.read(b, off, len - off);
+                        if (n <= 0) break;
+                        off += n;
+                    }
+                    return off > 0 ? new String(b, 0, off, "UTF-8") : "";
+                } finally {
+                    try { in.close(); } catch (Throwable ignored) { }
+                }
+            }
         } catch (Throwable t) {
             return "";
         }

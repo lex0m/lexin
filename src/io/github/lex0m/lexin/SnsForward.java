@@ -87,6 +87,11 @@ final class SnsForward {
         return QUEUE.poll();
     }
 
+    /** 启动失败时把队头放回去，等下一次分享界面关闭再试，不静默丢用户内容。 */
+    private static synchronized void requeue(Intent i) {
+        if (i != null) QUEUE.addFirst(i);
+    }
+
     private static void fireNext() {
         long dt = System.currentTimeMillis() - lastStart;
         if (dt < 800L) {                       // 同一个分享界面别连发；太近就稍后再试
@@ -105,12 +110,16 @@ final class SnsForward {
             public void run() {
                 try {
                     Context ctx = Features.app;
-                    if (ctx == null) return;
+                    if (ctx == null) {
+                        requeue(next);
+                        return;
+                    }
                     next.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     lastStart = System.currentTimeMillis();
                     ctx.startActivity(next);
                     Log.d(T + "next share fired");
                 } catch (Throwable t) {
+                    requeue(next);
                     Log.d(T + "next share failed: " + t);
                 }
             }
@@ -571,7 +580,7 @@ final class SnsForward {
         Intent i = new Intent(Intent.ACTION_SEND);
         i.setType("text/plain");
         i.putExtra(Intent.EXTRA_TEXT, text);
-        i.setClassName(Entry.HOST, S.WX_P15);
+        i.setClassName(Veil.HOST, S.WX_P15);
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         return i;
     }
@@ -604,7 +613,7 @@ final class SnsForward {
         Intent i = new Intent(Intent.ACTION_SEND_MULTIPLE);
         i.setType("image/png");
         i.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
-        i.setClassName(Entry.HOST, S.WX_P15);
+        i.setClassName(Veil.HOST, S.WX_P15);
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
         return i;
     }
@@ -633,7 +642,7 @@ final class SnsForward {
             Intent i = new Intent(Intent.ACTION_SEND);
             i.setType("video/mp4");
             i.putExtra(Intent.EXTRA_STREAM, uri);
-            i.setClassName(Entry.HOST, S.WX_P15);
+        i.setClassName(Veil.HOST, S.WX_P15);
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
             return i;
         } catch (Throwable t) {

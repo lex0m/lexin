@@ -32,6 +32,13 @@ final class CfgBus {
     /** 微信 → 模块：改一项。 */
     static final String PUT = "x.p";
     /**
+     * 微信 → 模块：整份配置（v1.7.24）。
+     *
+     * 用在"宿主镜像比模块镜像新"的启动收敛，以及 pending 写入被旧全量冲掉之后的纠偏：
+     * 一次广播带完 N 个键，不用发 N 条（少 N-1 次跨进程唤醒，也少 N-1 次痕迹）。
+     */
+    static final String PUT_ALL = "x.a";
+    /**
      * 微信 → 模块：语音转码请求（v1.7）。
      *
      * 以前这条路是 startActivity(ConvertActivity) —— 透明主题也是 Activity，
@@ -59,7 +66,7 @@ final class CfgBus {
      * 改成 `-n io.github.lex0m.lexin/.CfgReceiver` 立刻写盘）⇒ 配置同步从 v1.4 起
      * 其实一直是断的。显式指定组件后不再依赖系统的隐式广播解析。
      */
-    private static final String RECV = "io.github.lex0m.lexin.CfgReceiver";
+    private static final String RECV = Veil.RECV;
 
     /** 防伪 MAC（见 {@link Sig}）：第三方 App 算不出来，伪造的广播直接丢。 */
     static final String EXTRA_SIG = "g";
@@ -91,7 +98,6 @@ final class CfgBus {
 
     static void watchHost(Context ctx) {
         if (armed || ctx == null) return;
-        armed = true;
         try {
             BroadcastReceiver r = new BroadcastReceiver() {
                 @Override
@@ -126,6 +132,7 @@ final class CfgBus {
             } else {
                 ctx.registerReceiver(r, f);
             }
+            armed = true;          // 注册真正成功才封口，失败还能再试
             requestAll(ctx);
         } catch (Throwable t) {
             Storage.diag("bus watch: " + t.getClass().getSimpleName());
@@ -183,6 +190,7 @@ final class CfgBus {
         try {
             Intent i = new Intent(REQ);
             i.putExtra(EXTRA_SIG, Sig.of(REQ));
+            Storage.noteReq();
             ctx.sendBroadcast(toModule(i));
         } catch (Throwable ignored) {
             // 模块没装/被禁：拿不到就用默认值
@@ -204,6 +212,34 @@ final class CfgBus {
     }
 
     /**
+     * 微信侧：把整份镜像推给模块（v1.7.24）。
+     *
+     * 载荷与 {@link #payloadFull} 同构，MAC 也复用同一条规则；接收端在 CfgReceiver 里。
+     */
+    static void pushAllRemote(Context ctx, java.util.Map<String, String> mem) {
+        if (ctx == null || mem == null) return;
+        try {
+            java.util.ArrayList<String> kv = new java.util.ArrayList<>(mem.size());
+            for (java.util.Map.Entry<String, String> e : mem.entrySet()) {
+                kv.add(e.getKey() + "=" + e.getValue());
+            }
+            Intent i = toModule(new Intent(PUT_ALL));
+            i.putStringArrayListExtra(EXTRA_KV, kv);
+            i.putExtra(EXTRA_SIG, Sig.of(payloadAll(kv)));
+            ctx.sendBroadcast(i);
+        } catch (Throwable ignored) {
+            // 发不出去就靠宿主镜像活着（下次启动还会再收敛一次）
+        }
+    }
+
+    /** 批量 PUT 的 MAC 载荷：action + 每条 k=v（顺序与发送端一致）。 */
+    static String payloadAll(java.util.List<String> kv) {
+        StringBuilder sb = new StringBuilder(PUT_ALL);
+        if (kv != null) for (String line : kv) sb.append('|').append(line == null ? "" : line);
+        return sb.toString();
+    }
+
+    /**
      * 模块侧的接收器还在不在。
      *
      * 免 root 内嵌框架（LSPatch/NPatch）下模块**没有独立安装、也没有自己的组件**，
@@ -220,7 +256,17 @@ final class CfgBus {
             Intent probe = toModule(new Intent(VOICE_REQ));
             java.util.List<android.content.pm.ResolveInfo> l =
                     ctx.getPackageManager().queryBroadcastReceivers(probe, 0);
-            return l != null && !l.isEmpty();
+            if (l != null && !l.isEmpty()) return true;
+        } catch (Throwable ignored) {
+            // 包可见性/ROM 限制：继续用 provider 探活
+        }
+        // v1.7.32：模块清单的 <queries> 只对模块进程生效；在微信进程里
+        // queryBroadcastReceivers 可能被包可见性过滤成空。此时退回 forceQueryable 的
+        // BgProvider ping 探活，避免明明能发显式广播却被误判为「模块未安装」。
+        try {
+            Bundle out = ctx.getContentResolver().call(
+                    BgProvider.uriOf(BgProvider.PATH_ALL), "ping", null, null);
+            return out != null && out.getBoolean("ok", false);
         } catch (Throwable t) {
             return false;
         }
@@ -258,7 +304,7 @@ final class CfgBus {
         if (ctx == null || payload == null) return;
         try {
             Intent i = new Intent(VOICE_DONE);
-            i.setPackage(Entry.HOST);
+            i.setPackage(Veil.HOST);
             i.putExtra(EXTRA_VAL, payload);
             i.putExtra(EXTRA_SIG, Sig.of(VOICE_DONE + "|" + payload));
             ctx.sendBroadcast(i);
@@ -289,7 +335,7 @@ final class CfgBus {
                 kv.add(e.getKey() + "=" + e.getValue());
             }
             Intent i = new Intent(FULL);
-            i.setPackage(Entry.HOST);
+            i.setPackage(Veil.HOST);
             i.putStringArrayListExtra(EXTRA_KV, kv);
             i.putExtra(EXTRA_SIG, Sig.of(payloadFull(kv)));
             ctx.sendBroadcast(i);
@@ -300,7 +346,7 @@ final class CfgBus {
 
     /** 微信 → 模块：一律显式组件，免得被系统的隐式广播解析/ROM 管控吞掉。 */
     private static Intent toModule(Intent i) {
-        i.setClassName(Entry.MODULE, RECV);
+        i.setClassName(Veil.PKG, RECV);
         i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
         return i;
     }

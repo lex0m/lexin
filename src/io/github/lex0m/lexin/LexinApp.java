@@ -14,11 +14,16 @@ public class LexinApp extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
-        try {
-            WorkDirWatcher.install(this);
-            WorkService.kick(this);      // 顺手拉起常驻服务（后台可能被拒，失败就靠 Activity 启动）
-        } catch (Throwable ignored) {
-            // 监听起不来不影响 App 其它功能
-        }
+        // v1.7.32：每一步独立兜底。以前整段一个 try，前面一步抛异常会让后面的
+        // WxVersion/Env/工作目录监听全部被跳过，且下次进程启动前没有补救机会。
+        try { Storage.init(this); } catch (Throwable ignored) { }
+        try { Log.setRuntime(Storage.diag()); } catch (Throwable ignored) { }
+        try { WxVersion.init(this); } catch (Throwable ignored) { }
+        try { Env.init(this); } catch (Throwable ignored) { }
+        try { Anchors.init(); } catch (Throwable ignored) { }
+        try { WorkDirWatcher.install(this); } catch (Throwable ignored) { }
+        // v1.7.27：即使监听随后被系统回收/空闲自停，JobScheduler 也会每 15 分钟看一眼信箱
+        try { WorkDirWatcher.schedule(this); } catch (Throwable ignored) { }
+        // Application 也会由开机广播、后台组件创建；不能从这里无条件启动 dataSync FGS。
     }
 }

@@ -1,0 +1,9 @@
+PASS signature  rc=6，旧 APK、mapping、哈希及历史 idsig 均未变
+PASS badging    rc=11，旧 APK、mapping、哈希及历史 idsig 均未变
+PASS structure  rc=42，旧 APK、mapping、哈希及历史 idsig 均未变
+PASS lock         rc=8，拒绝并发且锁未被删除
+lexin-1.7.22.apk: OK
+lexin-1.7.23-debug.apk: OK
+lexin-1.7.23.apk: OK
+lexin.apk: OK
+PASS publish      正式包与诊断包隔离，生成的校验清单一致

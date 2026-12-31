@@ -130,11 +130,15 @@ final class Status {
         sb.append(HEAD)
                 .append("v=").append(Features.MODULE_VERSION)
                 .append("|wx=").append(WxVersion.name())
-                .append("|code=").append(WxVersion.code())
+                .append("|code=").append(WxVersion.longCode())
                 // v1.7.9：环境快照（系统版本 / ROM / 框架形态）——排查"换了手机就不灵"的第一眼信息
                 .append("|os=").append(sanitize(Compat.snapshot(Features.app)))
                 // v1.7.9：各解析来源计数 —— 证明 DexKit 兜底有没有真的接管
                 .append("|src=").append(Anchors.sourceSummary())
+                // v1.7.27：环境摘要（系统/ROM/ABI/框架/内嵌/多用户）——
+                // 换设备排查时先看这一条，就能分清"机器/形态不匹配"还是"功能没适配"
+                .append("|env=").append(sanitize(Env.summary()))
+                .append("|cov=").append(Anchors.tableCovered() ? "table" : "dex")
                 .append("|pid=").append(android.os.Process.myPid())
                 .append("|ts=").append(now)
                 .append('\n');

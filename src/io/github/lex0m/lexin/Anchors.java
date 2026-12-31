@@ -163,6 +163,7 @@ final class Anchors {
 
     private static volatile JSONObject rules;
     private static volatile JSONObject versions;
+    private static volatile String versionIdentity = "";
     private static volatile JSONObject learned;
     private static volatile boolean loaded = false;
     private static volatile boolean tableOk = false;
@@ -172,8 +173,16 @@ final class Anchors {
     private static final int MAX_ATTEMPTS = 4;
 
     static void init() {
-        if (loaded) return;
+        WxVersion.init(Features.app);
+        String identity = WxVersion.cacheKey();
+        if (loaded && java.util.Objects.equals(versionIdentity, identity)) return;
         synchronized (LOCK) {
+            if (!java.util.Objects.equals(versionIdentity, identity)) {
+                versionIdentity = identity;
+                cache.clear();
+                source.clear();
+                learned = readLearned();
+            }
             if (loaded) return;
             attempts++;
             try {
@@ -222,6 +231,7 @@ final class Anchors {
 
     /** 槽位对应的全部类（sns_db 这类一个版本里可能有多个库对象）。 */
     static List<Class<?>> all(String slot) {
+        init(); // 查询失败后版本恢复时，不能继续复用未知版本阶段的空缓存。
         List<Class<?>> c = cache.get(slot);
         if (c != null) return c;
         synchronized (LOCK) {
@@ -246,6 +256,32 @@ final class Anchors {
         return !all(slot).isEmpty();
     }
 
+    /**
+     * 只查缓存/版本表/学习缓存，不触发 DexKit 现扫。
+     * 面板摘要与诊断导出跑在 UI/诊断线程，DexKit 的 findClasses 没有硬超时，
+     * 表外槽位可能卡住整个诊断包导出；现扫交给后台 AutoScan/功能安装路径。
+     */
+    private static boolean okNoScan(String slot) {
+        init();
+        List<Class<?>> c = cache.get(slot);
+        if (c != null) return !c.isEmpty();
+        List<Class<?>> out = verifyAll(slot, fromVersion(slot, WxVersion.tableName()), "table");
+        if (out.isEmpty()) {
+            for (String v : nearby(WxVersion.tableName())) {
+                out = verifyAll(slot, fromVersion(slot, v), v);
+                if (!out.isEmpty()) break;
+            }
+        }
+        if (out.isEmpty()) out = verifyAll(slot, learnedName(slot), "learned");
+        if (out.isEmpty()) out = verifyAll(slot, AutoScan.candidates(slot), "scan");
+        if (!out.isEmpty()) {
+            synchronized (LOCK) {
+                if (!cache.containsKey(slot)) cache.put(slot, out);
+            }
+        }
+        return !out.isEmpty();
+    }
+
     static String name(String slot) {
         Class<?> c = cls(slot);
         return c == null ? null : c.getName();
@@ -253,9 +289,9 @@ final class Anchors {
 
     private static List<Class<?>> resolve(String slot) {
         init();
-        List<Class<?>> out = verifyAll(slot, fromVersion(slot, WxVersion.name()), "table");
+        List<Class<?>> out = verifyAll(slot, fromVersion(slot, WxVersion.tableName()), "table");
         if (!out.isEmpty()) return out;
-        for (String v : nearby(WxVersion.name())) {
+        for (String v : nearby(WxVersion.tableName())) {
             out = verifyAll(slot, fromVersion(slot, v), v);
             if (!out.isEmpty()) return out;
         }
@@ -269,9 +305,31 @@ final class Anchors {
         return out;
     }
 
-    /** DexKit 兜底的进程内预算（见 {@link #dexCandidates(String)}）。 */
-    private static final java.util.concurrent.atomic.AtomicInteger DEX_BUDGET =
-            new java.util.concurrent.atomic.AtomicInteger(8);
+    /**
+     * DexKit 兜底的进程内预算（v1.7.27 改成"按耗时"而不是"按次数"）。
+     *
+     * 为什么改：以前是"一次启动最多试 8 个槽位"，可这 8 次里可能有一半是空扫 ——
+     * 在**不在锚点表里的微信版本**（8.0.4x~8.0.70、8.0.81+）上，一共二十多个槽位等着扫，
+     * 8 次根本不够，而表内版本通常一次都不需要扫。现在按"耗时上限"控制：
+     * 表内版本 600ms（几乎立刻结束），表外版本 2500ms（够扫完绝大多数特征槽位），
+     * 且 native 不可用（32 位 / so 缺失）时直接不进这条路。
+     */
+    private static final java.util.concurrent.atomic.AtomicLong DEX_DEADLINE =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+
+    private static boolean dexBudget() {
+        if (!DexFind.available()) return false;          // 32 位/so 缺失：别每次都抛一遍再吞掉
+        long now = System.currentTimeMillis();
+        long d = DEX_DEADLINE.get();
+        if (d == 0L) {
+            long span = tableCovered() ? 600L : 2500L;
+            long want = now + span;
+            // 两个线程同时进来时只有一个人能设初值，另一个直接用
+            if (DEX_DEADLINE.compareAndSet(0L, want)) d = want;
+            else d = DEX_DEADLINE.get();
+        }
+        return now < d;
+    }
 
     /**
      * DexKit 兜底候选（v1.7.9）。
@@ -289,7 +347,7 @@ final class Anchors {
     private static List<String> dexCandidates(String slot) {
         try {
             if (versions != null) {
-                JSONObject v = versions.optJSONObject(WxVersion.name());
+                JSONObject v = versions.optJSONObject(WxVersion.tableName());
                 JSONObject s = v == null ? null : v.optJSONObject("slots");
                 if (s != null && s.opt(slot) != null) return new ArrayList<>();   // 表里有 → 不碰
             }
@@ -303,12 +361,9 @@ final class Anchors {
                 if (s != null && !s.isEmpty()) want.add(s);
             }
             if (want.isEmpty()) return new ArrayList<>();
-            // 预算闸：一次启动最多试 DEX_BUDGET 个槽位。老版本用户（表里没有他那版）
-            // 否则会把每个缺失槽位都扫一遍，25 × ~300ms 就是启动明显变慢。
-            if (DEX_BUDGET.decrementAndGet() < 0) {
-                DEX_BUDGET.incrementAndGet();
-                return new ArrayList<>();
-            }
+            // 预算闸：按耗时控制（见 dexBudget）。表外版本给 2.5 秒，表内版本 0.6 秒，
+            // 保证"老版本用户能多适配几项"和"新版本用户不为兜底买单"同时成立。
+            if (!dexBudget()) return new ArrayList<>();
             String pkg = def.optString("pkg", "");
             // exact=false：锚点表里的 strings 是**日志前缀片段**（如 "doRevokeMsg revokeFlag="），
             // 用 usingEqStrings 精确匹配必然 0 命中（真机验证过一次，兜底链看着跑完其实没找着）。
@@ -463,9 +518,9 @@ final class Anchors {
 
     /** 依次尝试：当前版本 → 邻近版本（拿到第一份非空即可）。 */
     private static List<String> candidates(String slot) {
-        List<String> out = fromVersion(slot, WxVersion.name());
+        List<String> out = fromVersion(slot, WxVersion.tableName());
         if (!out.isEmpty()) return out;
-        for (String v : nearby(WxVersion.name())) {
+        for (String v : nearby(WxVersion.tableName())) {
             out = fromVersion(slot, v);
             if (!out.isEmpty()) return out;
         }
@@ -492,6 +547,11 @@ final class Anchors {
                 return null;
             }
             source.put(slot, from);
+            // v1.7.27：现找出来的结果必须落盘。以前每次冷启动都重新扫一遍，
+            // 在表外版本上等于把 2.5 秒预算反复花在同一批槽位上（而且每次都只来得及扫前几个）。
+            if (("dexkit".equals(from) || "scan".equals(from)) && methodName == null) {
+                learn(slot, className);
+            }
             Log.d(T + "resolved " + slot + " -> " + className + " (" + from + ")"
                     + " loader=" + c.getClassLoader());
             return c;
@@ -636,7 +696,9 @@ final class Anchors {
 
     private static JSONObject readLearned() {
         try {
-            String s = Storage.str(key(), "");
+            String cacheKey = key();
+            if (cacheKey == null) return null;
+            String s = Storage.str(cacheKey, "");
             if (s == null || s.isEmpty()) return null;
             return new JSONObject(s);
         } catch (Throwable ignored) {
@@ -654,15 +716,16 @@ final class Anchors {
             for (String n : have) arr.put(n);
             cur.put(slot, arr.length() == 1 ? arr.getString(0) : arr);
             learned = cur;
-            Storage.setStr(key(), cur.toString());
+            String cacheKey = key();
+            if (cacheKey != null) Storage.setStr(cacheKey, cur.toString());
         } catch (Throwable ignored) {
             // 缓存写不进去也不影响本次运行
         }
     }
 
-    /** 缓存按 versionCode 分开：换版本自动作废，不需要手动清。 */
+    /** 含版本名与完整 longVersionCode；未知版本不读写跨版本共享缓存。 */
     private static String key() {
-        return "ax_" + (WxVersion.code() > 0 ? WxVersion.code() : 0);
+        return WxVersion.cacheKey();
     }
 
     // ── 面板要用的展示接口 ───────────────────────────────────────────────────
@@ -718,7 +781,7 @@ final class Anchors {
                 for (int i = 1; i < f.length; i++) {
                     boolean yes = false;
                     try {
-                        yes = ok(f[i]);
+                    yes = okNoScan(f[i]);
                     } catch (Throwable ignored) {
                         // 单槽位失败继续
                     }
@@ -742,7 +805,7 @@ final class Anchors {
         for (String[] f : FEATURES) {
             boolean yes = false;
             for (int i = 1; i < f.length; i++) {
-                if (ok(f[i])) {
+                if (okNoScan(f[i])) {
                     yes = true;
                     break;
                 }
@@ -771,7 +834,7 @@ final class Anchors {
             StringBuilder detail = new StringBuilder();
             for (int i = 1; i < f.length; i++) {
                 if (detail.length() > 0) detail.append(" · ");
-                detail.append(label(f[i])).append(ok(f[i]) ? "✓" : "✗");
+                detail.append(label(f[i])).append(okNoScan(f[i]) ? "✓" : "✗");
             }
             out.put(f[0], detail.toString());
         }
@@ -863,6 +926,7 @@ final class Anchors {
         synchronized (LOCK) {
             cache.clear();
             source.clear();
+            DEX_DEADLINE.set(0L);      // 换代了，重新给一次预算
         }
     }
 
@@ -876,13 +940,42 @@ final class Anchors {
         }
     }
 
+    /**
+     * 当前微信版本是否在锚点表的 versions 里（v1.7.27）。
+     *
+     * 面板/诊断要回答一个问题：**这套适配是查表来的，还是按 dex 特征现找的？**
+     * 不在表里的版本（8.0.4x~8.0.70、8.0.81+）只有现找，命中率天然低一些，
+     * 这句话决定用户看到的"未适配"该不该当成 bug。
+     */
+    static boolean tableCovered() {
+        try {
+            init();
+            String v = WxVersion.tableName();
+            return versions != null && v != null && !v.isEmpty()
+                    && versions.optJSONObject(v) != null;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 本机学习缓存里有几项（换版本自动作废，所以是"这一版已适配多少"的直接证据）。 */
+    static int learnedCount() {
+        try {
+            JSONObject l = learned;
+            return l == null ? 0 : l.length();
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
     /** 面板「重新适配」：清掉内存与学习缓存，触发重扫。 */
     static void forget() {
         synchronized (LOCK) {
             cache.clear();
             source.clear();
             learned = null;
-            Storage.setStr(key(), "");
+            String cacheKey = key();
+            if (cacheKey != null) Storage.setStr(cacheKey, "");
             AutoScan.reset();
             // 重扫要重新登记「哪些槽位没解析出来」：reset() 把 unresolved 清空后，
             // AutoScan.schedule() 会因为「没有待办」直接返回 —— 面板那个按钮以前是假的。

@@ -49,8 +49,12 @@ final class VoiceExport {
         synchronized (VoiceExport.class) {
             if (libTried) return libOk;
             try {
-                System.loadLibrary("lexinaudio");
-                libOk = true;
+                if (!Compat.is64Bit()) {
+                    libOk = false;                 // 32 位没有 arm64 的 lexinaudio
+                } else {
+                    System.loadLibrary("lexinaudio");
+                    libOk = true;
+                }
             } catch (Throwable t) {
                 libOk = false;
             }

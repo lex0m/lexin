@@ -1,7 +1,5 @@
 package io.github.lex0m.lexin;
 
-import de.robv.android.xposed.XposedBridge;
-
 /** 日志：发布版静默。写出去的每一行都会落进宿主的模块日志，等于留痕迹。 */
 final class Log {
 
@@ -13,6 +11,28 @@ final class Log {
      * **默认关** —— 发布版一个字都不写；要排查时在面板里打开，重启微信后才会开始记录。
      */
     private static volatile boolean runtime = false;
+    /** XposedBridge.log 的反射句柄；模块自己的进程没有 Xposed 类，这里保持空实现。 */
+    private static volatile java.lang.reflect.Method xpLog;
+    private static volatile boolean xpChecked = false;
+
+    private static void writeXposed(String msg) {
+        try {
+            if (!xpChecked) {
+                synchronized (Log.class) {
+                    if (!xpChecked) {
+                        try {
+                            Class<?> c = Class.forName("de.robv.android.xposed.XposedBridge",
+                                    false, Log.class.getClassLoader());
+                            xpLog = c.getMethod("log", String.class);
+                        } catch (Throwable ignored) { }
+                        xpChecked = true;
+                    }
+                }
+            }
+            java.lang.reflect.Method m = xpLog;
+            if (m != null) m.invoke(null, msg);
+        } catch (Throwable ignored) { }
+    }
 
     /**
      * 内存环形缓冲（v1.7.11）：只为「一键诊断导出」留现场。
@@ -73,14 +93,50 @@ final class Log {
         }
     }
 
+    /**
+     * 高频行（命中计数）专用：只写框架日志，**不进环形缓冲**（v1.7.25）。
+     *
+     * 真机诊断包里的现场：800 行里有 700 多行是 "svc-hit: 撤回标记"，
+     * 真正有用的（锚点解析失败、广播被拦、面板构建）全被挤掉了。
+     * 命中数本来就有 Probe 的计数器，不需要每命中一次就占一行环形缓冲。
+     */
+    static void dNoRing(String msg) {
+        if (!DEBUG && !runtime) return;
+        try {
+            writeXposed(msg);
+        } catch (Throwable ignored) {
+            // 日志永不抛异常
+        }
+    }
+
+    /** 低频但重要的事件行：进环 + 进 logcat，不进 XposedBridge（Vector 那条看不到）。 */
+    static void event(String msg) {
+        record("E", msg);
+        if (!DEBUG && !runtime) return;
+        try {
+            android.util.Log.d("mm", msg);
+        } catch (Throwable ignored) {
+            // 同上
+        }
+    }
+
     /** Emits only when DEBUG is on（或用户临时打开了运行时日志）. */
     static void d(String msg) {
         record("D", msg);                       // 同上：打印与记录是两条独立的路
         if (!DEBUG && !runtime) return;
         try {
-            XposedBridge.log(msg);
+            writeXposed(msg);
         } catch (Throwable ignored) {
             // 日志永不抛异常
+        }
+        // v1.7.26 热修：Vector 框架不把 XposedBridge.log 写进 /data/adb/lspd/log，
+        // 现场只能靠"模块内环形缓冲"，可导出但又得用户手动点。
+        // 这里同时写一条 logcat（中性 tag，别的应用读不到系统日志），
+        // 排查时可以直接 `logcat -d | grep svc-` 拿到模块自己的时间线。
+        try {
+            android.util.Log.d("mm", msg);
+        } catch (Throwable ignored) {
+            // 同上
         }
     }
 }

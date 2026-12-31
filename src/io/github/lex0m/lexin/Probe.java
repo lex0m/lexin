@@ -67,8 +67,8 @@ final class Probe {
     static void hit(String feature) {
         Row r = row(feature);
         long now = System.currentTimeMillis();
-        // 诊断包才输出（正式包 Log.d 是空实现），用于在真机上确认"哪些 hook 真的被调用"
-        Log.d("svc-hit: " + feature);
+        // 只写框架日志、不进环形缓冲：每命中一次占一行会把诊断包挤满（v1.7.25）
+        Log.dNoRing("svc-hit: " + feature);
         if (r.first == 0L) r.first = now;
         r.last = now;
         r.hits++;

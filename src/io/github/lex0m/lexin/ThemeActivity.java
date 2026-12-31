@@ -34,6 +34,10 @@ public class ThemeActivity extends Activity {
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         Ui.noForceDark(this);          // 深色模式下别把浅色界面强制反转
+        Ui.windowBackground(this, Color.parseColor("#F6F6F8"));
+        // 这一页固定浅色配色：即使同进程的 SettingsActivity 刚切过深色主题，
+        // 也明确按「浅色底」处理（darkSurface=false → 状态栏/导航栏用深色图标）。
+        Ui.edgeToEdge(this, false);
         Storage.init(getApplicationContext());
         if (Storage.num("disc_v", 0) < 1) {
             // 与面板同一套免责声明：首次打开先读完再进界面
@@ -49,6 +53,13 @@ public class ThemeActivity extends Activity {
         buildUi();
     }
 
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        // 模块进程没有 Xposed API，选图结果由本 Activity 直接转交 ImagePicker。
+        ImagePicker.handleResult(this, requestCode, resultCode, data);
+    }
+
     private void buildUi() {
 
         ScrollView scroll = new ScrollView(this);
@@ -56,7 +67,7 @@ public class ThemeActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(22) + statusBarPx(), dp(18), dp(28) + Ui.navBarPx(this));
+        Ui.fitSystemBars(root, dp(18), dp(22), dp(18), dp(28));
         scroll.addView(root);
 
         root.addView(backBar());
@@ -234,7 +245,7 @@ public class ThemeActivity extends Activity {
             public void onClick(View v) {
                 try {
                     android.content.Intent i = new android.content.Intent();
-                    i.setClassName(getPackageName(), "io.github.lex0m.lexin.SettingsActivity");
+                    i.setClassName(getPackageName(), Veil.ACT_SETTINGS);
                     i.addFlags(android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
                     startActivity(i);
                 } catch (Throwable ignored) {

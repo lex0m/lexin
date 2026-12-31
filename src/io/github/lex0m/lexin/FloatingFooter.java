@@ -32,11 +32,20 @@ final class FloatingFooter {
 
     private static volatile Class<?> footerCls;
 
+    /**
+     * 已经被我们改过的底栏（弱引用，不会拖住宿主的 View）。
+     * 关掉开关时靠它把当前页还原 —— 否则旧页面的圆角/边距会一直留到下次进聊天。
+     */
+    private static final java.util.Map<View, Boolean> TOUCHED =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<View, Boolean>());
+
     static void install() {
+        // v1.7.24：这一代加载器上已经装好了，直接返回（热生效可以安全地重复调用）
+        if (Once.done("ffoot", Features.epoch())) return;
         // v1.6 懒挂载：确认配置是关的就不挂（拿不到配置时维持旧行为，免得饿死用户开着的功能）
         if (Storage.confident() && !Prefs.onDefault(Prefs.K_FLOAT_FOOTER)) {
             Status.armed("悬浮聊天底栏", 0);
-            Status.note("悬浮聊天底栏", "未开启（默认关，开了重启微信才挂）");
+            Status.note("悬浮聊天底栏", "未开启（默认关，打开开关即刻生效）");
             return;
         }
 
@@ -45,6 +54,7 @@ final class FloatingFooter {
             footerCls = Silent.cls(Features.loader, CHAT_FOOTER_CLS);
         }
         boolean ok = footerCls != null && hook();
+        if (ok) Once.mark("ffoot", Features.epoch());
         Status.set("悬浮聊天底栏", ok);
         Status.note("悬浮聊天底栏", ok ? "聊天输入栏已悬浮卡片化" : "当前微信版本未适配");
         Log.d(T + "install ok=" + ok + " cls=" + (footerCls == null ? "null" : footerCls.getName()));
@@ -61,6 +71,7 @@ final class FloatingFooter {
                     try {
                         if (!Prefs.onDefault(Prefs.K_FLOAT_FOOTER)) return;
                         final Object footer = p.thisObject;
+                        if (footer instanceof View) TOUCHED.put((View) footer, Boolean.TRUE);
                         applyDrawingStyle(footer);
                         // 边距要等父容器 addView 之后（LayoutParams 才有），用 View.post 等一趟。
                         // 以前挂 onAttachedToWindow，但 8.0.80 的 ChatFooter 没声明这个方法
@@ -128,6 +139,36 @@ final class FloatingFooter {
         mlp.leftMargin = m;
         mlp.rightMargin = m;
         footer.requestLayout();
+    }
+
+    /**
+     * 关掉开关时把已经改过的底栏还原（{@link Hot} 调用）。
+     *
+     * 只还原"我们确实动过的"那几个 View：圆角/裁剪/阴影归零，左右边距归零。
+     * 没动过的一个都不碰 —— 宁可少还原，也不要在宿主里乱改布局。
+     */
+    static void restoreAll() {
+        java.util.List<View> list;
+        synchronized (TOUCHED) {
+            list = new java.util.ArrayList<>(TOUCHED.keySet());
+        }
+        for (View v : list) {
+            try {
+                v.setElevation(0f);
+                v.setClipToOutline(false);
+                v.setOutlineProvider(null);
+                ViewGroup.LayoutParams lp = v.getLayoutParams();
+                if (lp instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                    mlp.leftMargin = 0;
+                    mlp.rightMargin = 0;
+                    v.requestLayout();
+                }
+            } catch (Throwable ignored) {
+                // 单个 View 还原失败不影响其它
+            }
+        }
+        TOUCHED.clear();
     }
 
     private FloatingFooter() {}

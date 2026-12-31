@@ -13,8 +13,8 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 /** 框架入口。静默：不写日志，异常不向外抛。 */
 public final class Entry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
-    static final String HOST = "com.tencent.mm";
-    static final String MODULE = "io.github.lex0m.lexin";
+    static final String HOST = Veil.HOST;
+    static final String MODULE = Veil.PKG;
 
     /** 最早的入口回调：框架在这里把模块 APK 路径交给我们，主题资源才能直接从 APK 读。 */
     @Override
@@ -108,12 +108,43 @@ public final class Entry implements IXposedHookLoadPackage, IXposedHookZygoteIni
                                     Features.install(c, c.getClass().getClassLoader());
                                     alive(android.app.Application.getProcessName());
                                 }
-                                ClassLoader tcl = Thread.currentThread().getContextClassLoader();
-                                if (tcl != null) Features.adoptLoader(tcl);
-                                Features.adoptLoader(
-                                        ((Context) p.thisObject).getClass().getClassLoader());
+                                // v1.7.32：只采纳 Application 实例自己的 loader（权威运行时 loader）。
+                                // 以前先后 adopt 线程上下文 loader 与 Application loader；两者不同时
+                                // 第二次会改 loader 而不重挂 hook（现已重挂，但仍不该来回切）。
+                                ClassLoader appCl = null;
+                                try {
+                                    appCl = ((Context) p.thisObject).getClass().getClassLoader();
+                                } catch (Throwable ignored2) { }
+                                if (appCl != null) {
+                                    Features.adoptLoader(appCl);
+                                } else {
+                                    ClassLoader tcl = Thread.currentThread().getContextClassLoader();
+                                    if (tcl != null) Features.adoptLoader(tcl);
+                                }
                             } catch (Throwable ignored) {
                                 // 采纳失败就等首个 Activity
+                            }
+                        }
+                    });
+            // ── 第三兜底（v1.7.27）──
+            // 晚注入的框架（太极 / 虚拟空间 / 个别 LSPatch 分支）既不走 Application.attach，
+            // 也不走 Application.onCreate —— 注释里一直写着"等首个 Activity"，但代码里从来没有。
+            // 症状是模块 inert 且默认零日志，现场完全看不出发生了什么。
+            // 这里挂 Activity.onCreate 作为最后时点：命中一次就装，之后靠 installed 幂等失效。
+            XposedHelpers.findAndHookMethod(android.app.Activity.class, "onCreate",
+                    android.os.Bundle.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam p) {
+                            try {
+                                Object a = p.thisObject;
+                                if (a == null) return;
+                                if (Features.app == null) {
+                                    Features.install((Context) a, a.getClass().getClassLoader());
+                                    alive("first-activity");
+                                }
+                                Features.adoptLoader(a.getClass().getClassLoader());
+                            } catch (Throwable ignored) {
+                                // 静默
                             }
                         }
                     });

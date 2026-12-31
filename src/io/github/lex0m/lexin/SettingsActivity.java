@@ -2,6 +2,7 @@ package io.github.lex0m.lexin;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -23,14 +24,80 @@ public class SettingsActivity extends Activity {
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         if (!Ui.launchedByTrusted(this)) { finish(); return; }   // 第三方拉不开
-        Ui.noForceDark(this);          // 深色模式下别把浅色界面强制反转
+        Ui.noForceDark(this);          // 深色模式下别把系统强转（配色由 Ui.theme 自己给）
+        Ui.theme(this);                // v1.7.27：深色系统下用深色一套，不再是发光白板
+        Ui.windowBackground(this, Ui.BG);
+        Ui.edgeToEdge(this);           // v1.7.31：Android 15+ 强制 edge-to-edge，insets 交给根布局
+        try {
+            Env.init(getApplicationContext());
+        } catch (Throwable ignored) {
+            // 探测失败按默认值
+        }
         Prefs.init(getApplicationContext());
+        // v1.7.27：权限只能由 Activity 申请（面板跑在微信进程，用微信身份申请是错的）。
+        // 通知（33+）与存储（≤28）以前全项目 0 处申请 —— 用户装了就直接处于"没权限"状态。
+        askPermissions();
+        try {
+            WorkDirWatcher.schedule(this);      // 信箱兜底扫描（JobScheduler，15 分钟一次）
+        } catch (Throwable ignored) {
+            // 排不上就算了
+        }
         Disclaimer.gate(this, new Runnable() {
             @Override
             public void run() {
                 build();
             }
         });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!isFinishing() && Ui.launchedByTrusted(this)) WorkService.kick(this);
+    }
+
+    private static final int REQ_PERM = 0x4C47;
+
+    /**
+     * 申请运行期权限（v1.7.27）。
+     *
+     * 只申请真的会用到的两条：
+     *   · POST_NOTIFICATIONS（33+）：转码完成通知、常驻监听通知；
+     *   · WRITE_EXTERNAL_STORAGE（≤28）：Android 9 上直接读写公共 Download。
+     * 同一次安装只自动弹一次，之后靠设置页里的显式入口，避免每次进来都糊一脸。
+     */
+    private void askPermissions() {
+        try {
+            java.util.List<String> want = new java.util.ArrayList<>();
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(
+                    "android.permission.POST_NOTIFICATIONS")
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                want.add("android.permission.POST_NOTIFICATIONS");
+            }
+            if (Build.VERSION.SDK_INT <= 28 && checkSelfPermission(
+                    "android.permission.WRITE_EXTERNAL_STORAGE")
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                want.add("android.permission.WRITE_EXTERNAL_STORAGE");
+            }
+            if (want.isEmpty()) return;
+            if (Storage.on("perm_asked", false)) return;
+            Storage.setLocal("perm_asked", true);
+            requestPermissions(want.toArray(new String[0]), REQ_PERM);
+        } catch (Throwable ignored) {
+            // 申请不出去不影响任何功能
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] granted) {
+        super.onRequestPermissionsResult(req, perms, granted);
+        if (req != REQ_PERM) return;
+        try {
+            Env.invalidate();
+            Env.init(getApplicationContext());
+        } catch (Throwable ignored) {
+            // 重新探测失败按旧结论
+        }
     }
 
     private void build() {
@@ -68,9 +135,23 @@ public class SettingsActivity extends Activity {
                         openPanel();
                     }
                 });
+        Ui.infoRow(this, panelCard, "微信：我 → 设置 → 更多 → 关怀模式 → 长按「开启」", Ui.SUB);
+        // v1.7.27：这一页的开关只写模块自己的配置，要真正作用到微信还得靠广播送达。
+        // 以前不说明，用户在设置页里打开、回微信发现没变化，就会认为"开关是假的"。
+        if (Build.VERSION.SDK_INT >= 30 && !android.os.Environment.isExternalStorageManager()) {
+            Ui.actionRow(this, panelCard, "授予「所有文件访问」",
+                    "信箱模式（语音导出兜底）需要它", Ui.WARN, new Runnable() {
+                        @Override
+                        public void run() {
+                            WorkDirWatcher.requestAllFiles(SettingsActivity.this);
+                        }
+                    });
+        }
         Ui.infoRow(this, panelCard,
-                "面板跑在微信进程里（长按菜单、步数、批量标签只能在那边操作）。"
-                        + "也可以从微信进：我 → 设置 → 更多 → 关怀模式 → 长按「开启」。", Ui.SUB);
+                "本页的开关写入乐信配置，微信收到后生效。"
+                        + (Env.broadcastHostile()
+                        ? "这台手机的系统中转可能拦截，改完请用上面的「打开微信面板」在微信里再确认一次。"
+                        : "如果微信里没变化，点上面的「打开微信面板」进去看当前状态。"), Ui.SUB);
         root.addView(panelCard);
 
         DailyQuote.load(this, new DailyQuote.Cb() {
@@ -88,42 +169,37 @@ public class SettingsActivity extends Activity {
 
         LinearLayout g1 = Ui.card(this);
         Ui.section(this, g1, "聊天行为", Ui.C_CHAT);
-        sw(g1, Prefs.K_RECALL, "消息防撤回", "保留对方撤回的消息，并在气泡旁边标注方向");
-        sw(g1, Prefs.K_MOMENTS, "朋友圈保留", "对方删掉的评论与动态，本机留副本");
-        sw(g1, Prefs.K_ADS, "屏蔽广告位", "关闭开屏、小程序与朋友圈信息流广告");
+        sw(g1, Prefs.K_RECALL, "消息防撤回", "撤回后气泡旁标注");
+        sw(g1, Prefs.K_MOMENTS, "朋友圈保留", "删除的评论/动态留副本");
+        sw(g1, Prefs.K_ADS, "屏蔽广告位", "开屏 · 小程序 · 朋友圈");
         root.addView(g1);
 
         LinearLayout g2 = Ui.card(this);
         Ui.section(this, g2, "本地限制与媒体", Ui.C_LOCAL);
-        sw(g2, Prefs.K_LIMITS, "放宽本地限制", "放宽表情包数量、消息多选、状态字数上限");
-        sw(g2, Prefs.K_MEDIA, "自动查看原图", "浏览图片时自动切到原图，无需手动点");
-        sw(g2, Prefs.K_DICE, "骰子点数自选", "长按表情面板的骰子可指定点数");
-        sw(g2, Prefs.K_FIST, "猜拳结果自选", "长按表情面板的猜拳可指定出拳");
+        sw(g2, Prefs.K_LIMITS, "放宽本地限制", "表情包 · 多选 · 状态字数");
+        sw(g2, Prefs.K_MEDIA, "自动查看原图", "每张图首次打开时切原图");
+        sw(g2, Prefs.K_DICE, "骰子点数自选", "长按骰子指定点数");
+        sw(g2, Prefs.K_FIST, "猜拳结果自选", "长按猜拳指定出拳");
         root.addView(g2);
 
         LinearLayout g5 = Ui.card(this);
         Ui.section(this, g5, "转发增强", Ui.C_CHAT);
-        sw(g5, Prefs.K_FWD_MENU, "长按菜单加转发入口",
-                "不改微信任何判定，只在长按菜单里多一项「转发（乐信）」");
-        sw(g5, Prefs.K_FWD_SELECT, "解除多选上限", "放宽多选消息的数量限制");
-        Ui.infoRow(this, g5, "原则：不伪造消息、不经手上传，只放行或调用微信自己的链路。", Ui.SUB);
+        sw(g5, Prefs.K_FWD_MENU, "长按菜单加转发入口", "多一项「转发（乐信）」");
+        sw(g5, Prefs.K_FWD_SELECT, "解除多选上限", "多选消息不限数量");
         root.addView(g5);
 
         LinearLayout g6 = Ui.card(this);
         Ui.section(this, g6, "语音 · 底栏 · 标签", Ui.C_PLAY);
-        sw(g6, Prefs.K_VOICE_TEXT, "自动语音转文字",
-                "收到语音自动调微信官方转文字（不接第三方识别）");
-        sw(g6, Prefs.K_FLOAT_FOOTER, "悬浮聊天底栏", "聊天输入栏改成悬浮卡片（圆角 + 阴影 + 侧边距）");
-        sw(g6, Prefs.K_HOME_FLOAT_TAB, "主页悬浮底栏", "主页底部 TabBar 改成悬浮圆角卡片");
-        sw(g6, Prefs.K_BATCH_LABEL, "批量分类标签", "给多个好友批量打标签（走微信官方接口）");
-        Ui.infoRow(this, g6, "批量打标签的「选标签 → 选好友」流程在微信面板里操作"
-                + "（App 进程调不到微信的接口）。", Ui.SUB);
+        sw(g6, Prefs.K_VOICE_TEXT, "自动语音转文字", "收到语音自动转");
+        sw(g6, Prefs.K_FLOAT_FOOTER, "悬浮聊天底栏", "输入栏悬浮卡片");
+        sw(g6, Prefs.K_HOME_FLOAT_TAB, "主页悬浮底栏", "主页底栏悬浮卡片");
+        sw(g6, Prefs.K_BATCH_LABEL, "批量分类标签", "多好友批量打标签");
         root.addView(g6);
 
         LinearLayout g4 = Ui.card(this);
         Ui.section(this, g4, "系统与隐私", Ui.C_LOCAL);
-        sw(g4, Prefs.K_SCAN, "解除扫码限制", "相册、长按图片识别二维码不再受限");
-        sw(g4, Steps.K_ON, "运动步数修改", "传感器层改写步数，微信侧无改动；当前：" + Steps.label());
+        sw(g4, Prefs.K_SCAN, "解除扫码限制", "相册/长按图片可识别");
+        sw(g4, Steps.K_ON, "运动步数修改", "当前：" + Steps.label());
         Ui.actionRow(this, g4, "诊断日志",
                 (Storage.diag() ? "已开启" : "已关闭") + "（改完要重进微信才生效）",
                 Ui.OK, new Runnable() {
@@ -132,12 +208,11 @@ public class SettingsActivity extends Activity {
                         boolean on = !Storage.diag();
                         Storage.setOn(Storage.K_DIAG, on);
                         Log.setRuntime(on);
-                        toast(on ? "诊断日志已打开：复现一次问题后到 LSPosed 日志里看"
-                                : "诊断日志已关闭（发布版默认不写任何日志）");
+                        toast(on ? "诊断日志已打开" : "诊断日志已关闭");
                     }
                 });
         Ui.actionRow(this, g4, "一键诊断导出",
-                "环境 · 配置 · 锚点 · 状态 · 日志 → Download/乐信/诊断/", Ui.OK, new Runnable() {
+                "→ Download/乐信/诊断/", Ui.OK, new Runnable() {
                     @Override
                     public void run() {
                         toast("正在打包诊断信息…");
@@ -167,8 +242,7 @@ public class SettingsActivity extends Activity {
                     public void run() {
                         try {
                             Intent i = new Intent();
-                            i.setClassName("io.github.lex0m.lexin",
-                                    "io.github.lex0m.lexin.ThemeActivity");
+                            i.setClassName(Veil.PKG, Veil.ACT_THEME);
                             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                             startActivity(i);
                         } catch (Throwable ignored) {
@@ -261,6 +335,9 @@ public class SettingsActivity extends Activity {
             @Override
             public void on(boolean value) {
                 Prefs.setOn(k, value);
+                // 写后回读：写不进镜像时明确说出来，而不是让用户以为已经生效
+                boolean stuck = Storage.verify(k, value);
+                if (!stuck) toast("配置没落盘（等模块确认）");
             }
         });
     }
@@ -269,7 +346,7 @@ public class SettingsActivity extends Activity {
     private void openPanel() {
         try {
             android.content.Intent i = new android.content.Intent(Bridge.ACTION);
-            i.setPackage(Entry.HOST);
+                i.setPackage(Veil.HOST);
             long stamp = System.currentTimeMillis();
             i.putExtra("open_from", stamp);
             i.putExtra(Sig.EXTRA, Sig.of(Bridge.ACTION + "|" + stamp));

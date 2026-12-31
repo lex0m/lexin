@@ -29,16 +29,24 @@ final class HomeFloatingTab {
     private static final int BOTTOM_GAP_DP = 14;
     private static final int ELEVATION_DP = 12;
 
+    /** 改过的底栏 + 它原来的背景（关掉开关时按原样还回去）。 */
+    private static final java.util.Map<View, android.graphics.drawable.Drawable> TOUCHED =
+            java.util.Collections.synchronizedMap(
+                    new java.util.WeakHashMap<View, android.graphics.drawable.Drawable>());
+
     static void install() {
+        // v1.7.24：同一代加载器上装过就不再重复挂（热生效会反复调用）
+        if (Once.done("hftab", Features.epoch())) return;
         // v1.6 懒挂载：确认配置是关的就不挂（拿不到配置时维持旧行为，免得饿死用户开着的功能）
         if (Storage.confident() && !Prefs.onDefault(Prefs.K_HOME_FLOAT_TAB)) {
             Status.armed("主页悬浮底栏", 0);
-            Status.note("主页悬浮底栏", "未开启（默认关，开了重启微信才挂）");
+            Status.note("主页悬浮底栏", "未开启（默认关，打开开关即刻生效）");
             return;
         }
 
         Class<?> cls = Silent.cls(Features.loader, TAB_CLS);
         boolean ok = cls != null && hook(cls);
+        if (ok) Once.mark("hftab", Features.epoch());
         Status.set("主页悬浮底栏", ok);
         Status.note("主页悬浮底栏", ok ? "主页底栏已悬浮卡片化" : "当前微信版本未适配");
         Log.d(T + "install ok=" + ok + " cls=" + (cls == null ? "null" : cls.getName()));
@@ -52,7 +60,12 @@ final class HomeFloatingTab {
                 @Override
                 protected void afterHookedMethod(MethodHookParam p) {
                     try {
-                        if (Prefs.onDefault(Prefs.K_HOME_FLOAT_TAB)) applyDrawingStyle(p.thisObject);
+                        if (!Prefs.onDefault(Prefs.K_HOME_FLOAT_TAB)) return;
+                        if (p.thisObject instanceof View) {
+                            View v = (View) p.thisObject;
+                            if (!TOUCHED.containsKey(v)) TOUCHED.put(v, v.getBackground());
+                        }
+                        applyDrawingStyle(p.thisObject);
                     } catch (Throwable ignored) {
                         // 仅外观
                     }
@@ -119,6 +132,34 @@ final class HomeFloatingTab {
         mlp.rightMargin = side;
         mlp.bottomMargin = bottom;
         tab.requestLayout();
+    }
+
+    /** 关掉开关：圆角/阴影/半透明底 全部还原成它原来的样子。 */
+    static void restoreAll() {
+        java.util.Map<View, android.graphics.drawable.Drawable> copy;
+        synchronized (TOUCHED) {
+            copy = new java.util.LinkedHashMap<>(TOUCHED);
+        }
+        for (java.util.Map.Entry<View, android.graphics.drawable.Drawable> e : copy.entrySet()) {
+            View v = e.getKey();
+            try {
+                v.setElevation(0f);
+                v.setClipToOutline(false);
+                v.setOutlineProvider(null);
+                v.setBackground(e.getValue());
+                ViewGroup.LayoutParams lp = v.getLayoutParams();
+                if (lp instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                    mlp.leftMargin = 0;
+                    mlp.rightMargin = 0;
+                    mlp.bottomMargin = 0;
+                }
+                v.requestLayout();
+            } catch (Throwable ignored) {
+                // 单个失败不影响其它
+            }
+        }
+        TOUCHED.clear();
     }
 
     private HomeFloatingTab() {}

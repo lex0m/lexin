@@ -30,6 +30,7 @@ final class XP {
 
     private static volatile Object ref;
     private static volatile Method getString;
+    private static volatile Method reload;
 
     /** 读模块侧镜像；任何异常一律返回 null（调用方必须能容忍）。 */
     static String read(String modulePkg, String key) {
@@ -38,10 +39,14 @@ final class XP {
                 Class<?> c = Class.forName(CLS, false, XP.class.getClassLoader());
                 Constructor<?> ct = c.getConstructor(String.class, String.class);
                 Object o = ct.newInstance(modulePkg, PREFS);
-                c.getMethod("reload").invoke(o);
+                reload = c.getMethod("reload");
                 getString = c.getMethod("getString", String.class, String.class);
                 ref = o;
             }
+            // ★ v1.7.27：以前 reload() 只在构造时调一次 —— 进程内永远读第一次那份值，
+            //   模块侧改了配置这边看不见（真机 a.xml 的 mtime 停在 12-01 也是旁证）。
+            //   XSharedPreferences 的 reload() 就是"重读文件"，开销是一次小 XML 解析，低频调用可接受。
+            if (reload != null) reload.invoke(ref);
             Object v = getString.invoke(ref, key, null);
             return v instanceof String ? (String) v : null;
         } catch (Throwable t) {

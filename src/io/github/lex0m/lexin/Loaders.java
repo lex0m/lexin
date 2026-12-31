@@ -37,7 +37,12 @@ final class Loaders {
             add(seen, out, safeTccl());
             add(seen, out, Features.app == null ? null : Features.app.getClass().getClassLoader());
             add(seen, out, Loaders.class.getClassLoader());
-            add(seen, out, de.robv.android.xposed.XposedBridge.class.getClassLoader());
+            try {
+                // 模块自己的进程没有 Xposed API；用反射/捕获避免 NoClassDefFoundError 冒出去
+                Class<?> xb = Class.forName("de.robv.android.xposed.XposedBridge", false,
+                        Loaders.class.getClassLoader());
+                add(seen, out, xb.getClassLoader());
+            } catch (Throwable ignored) { }
             add(seen, out, ClassLoader.getSystemClassLoader());
             add(seen, out, new android.content.ContextWrapper(null) {
             }.getClass().getClassLoader());     // 兜底：框架侧的 loader

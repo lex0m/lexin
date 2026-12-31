@@ -54,17 +54,20 @@ final class Steps {
             Log.d(T + "skip: not main process");
             return;
         }
+        // v1.7.24：同一代加载器上装过就返回（热生效会反复调用；换 loader 时 epoch 变，照旧重挂）
+        if (Once.done("steps", Features.epoch())) return;
         // v1.6 懒挂载：开关没开就一个 hook 都不挂。
         // 运动步数默认关，以前的写法是"照挂不误、回调里再判断开关"—— 等于给每个用户都装上了
         // 一组用不到的 hook（其中还有 framework 的 SystemSensorManager），纯增检测面。
         if (!Prefs.onDefault(K_ON)) {
             Status.armed("运动步数", 0);
-            Status.note("运动步数", "未开启（默认关，开了重启微信才挂）");
+            Status.note("运动步数", "未开启（默认关，打开开关即刻生效）");
             return;
         }
         int wxLevel = hookWeChatSteps();     // 首选：微信自己算出来的"今天步数"（各家 provider 它自己处理了）
         int sensorLevel = hookSensorLayer(); // 兜底：框架传感器层
         boolean any = wxLevel + sensorLevel > 0;
+        if (any) Once.mark("steps", Features.epoch());
         hooked = any ? 1 : 0;
         Status.set("运动步数", any);
         Status.note("运动步数", any
@@ -326,7 +329,7 @@ final class Steps {
         try {
             String p = android.app.Application.getProcessName();
             if (p == null || p.isEmpty()) return true;      // 取不到就别乱跳，按主进程处理
-            return Entry.HOST.equals(p);
+        return Veil.HOST.equals(p);
         } catch (Throwable ignored) {
             return true;
         }

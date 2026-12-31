@@ -18,6 +18,7 @@ final class AdBlock {
     private static final String T = "svc-ad: ";
 
     static void install() {
+        if (Once.done("ad", Features.epoch())) return;
         int open = 0;
         open += deny(Anchors.AD_APPBRAND, "K2");
         open += deny(Anchors.AD_OPEN, "a");
@@ -27,6 +28,7 @@ final class AdBlock {
         int sns = blockMomentsAd();
 
         boolean any = open + sns > 0;
+        if (any) Once.mark("ad", Features.epoch());
         Status.armed("去广告", open + sns);
         Status.note("去广告", any
                 ? "拦截点 " + (open + sns) + " 个（开屏/小程序 " + open + " · 朋友圈 " + sns + "）"

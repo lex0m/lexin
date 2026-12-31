@@ -30,6 +30,20 @@ final class Features {
      */
     static boolean mainProcess = true;
 
+    /**
+     * 类加载器代数（v1.7.24）。
+     *
+     * Tinker 热修后真正执行的类来自补丁 dex，旧的 hook 挂在"死类"上。
+     * {@link #adoptLoader} 会把代数 +1，各功能据此判断"要不要在新一代上重挂"
+     * （见 {@link Once}）。没有这个代数，热生效（{@link Hot}）和换 loader 重挂会互相打架：
+     * 要么重复 hook，要么永远不重挂。
+     */
+    private static volatile int epoch = 1;
+
+    static int epoch() {
+        return epoch;
+    }
+
     private static volatile boolean installed = false;
     private static volatile boolean retried = false;
 
@@ -63,6 +77,13 @@ final class Features {
         } catch (Throwable ignored) {
             // 版本探测尽力而为
         }
+        // v1.7.27：环境探测必须在任何功能之前就位 —— 功能侧要靠它决定
+        // "这台机器上哪些路径可用"（32 位进程的 native、内嵌形态的组件、深色/紧凑版式）。
+        try {
+            Env.init(app);
+        } catch (Throwable ignored) {
+            // 探测失败一律按默认值走，绝不影响宿主
+        }
 
         // 配置先就位：Anchors 要读本机学习缓存、撤回记录要读历史，都走 Storage，
         // 顺序反了就会永远读到空值（学习缓存每次冷启丢失）。
@@ -85,6 +106,10 @@ final class Features {
         // ── 隐蔽：最先装 ──
         // 栈帧自检（TinkerCrashProtect）和 Matrix 的 native 自查都可能在启动阶段就跑过一次，
         // 排在功能后面装等于白装，所以它不吃 1.2 秒的延后。
+        // v1.7.24：Veil 在 Stealth 之前 —— Stealth 拦的是"微信写死的探针"，
+        // Veil 拦的是"通用面（栈 / 线程 / 包 / 文件 / prefs 键）"。
+        // 探针就算换了类名，它读到的栈里也已经没有模块帧了。
+        step(Veil::install);
         step(Stealth::install);         // 反检测：每个进程都要（Matrix 自查在哪个进程都可能跑）
         // 下面这些只在主进程有意义：多进程各装一份 = 白增暴露面（:push/:appbrand 里没人用面板/主题）
         if (mainProcess) {
@@ -157,16 +182,19 @@ final class Features {
     static void adoptLoader(ClassLoader cl) {
         if (cl == null || cl == loader) return;
         loader = cl;
+        epoch++;                  // 换代：各功能在 Once 里的"装过"记录自动失效
         Loaders.reset();          // 重新收集（补丁 dex 的 loader 此时已可见）
-        DexFind.resetCache();     // v1.7.9：同一特征在新 dex 里可能指向别的类，缓存必须作废
+        DexFind.resetBridge();    // v1.7.32：换 loader 后 DexKit 自身也必须重建（只清 cache 仍绑旧 cl）
         Compat.invalidate();      // 环境快照重算（hostVersion 等可能已变）
+        Env.invalidate();         // v1.7.27：换 loader 后 ABI/框架/loader 结论都要重算
+        Env.init(Features.app);
         Anchors.clearCacheOnly();
         // v1.7.22：换 loader 也意味着"模块 APK 的来源可能变了"（例如从补丁包 assets 切到
         // 运行时 loader 里的那份），让 Assets 重新探一次，别把早期失败的结论一直用下去。
         Assets.resetProbe();
         Anchors.retry();          // v1.7：换 loader 是"环境变了"，值得再读一次锚点表（C-01 自愈）
-        if (loaderAdopted) return;
-        loaderAdopted = true;
+        // v1.7.32：每次真正换 loader 都要重挂（Once 以 epoch 区分，重复 install 幂等）；
+        // 以前 loaderAdopted 一次性闸门会让第二次 adopt 只改 loader 不重挂，hook 留在旧类上。
         Log.d("svc-core: adopted runtime loader " + cl);
         step(Stealth::install);
         step(AntiRecall::install);
@@ -218,20 +246,53 @@ final class Features {
      *
      * 懒挂载的闸门在 install 时求值，而配置可能晚到几百毫秒；默认关的功能会被先跳过。
      * 这里在配置到达后补一次 —— 只补一次，且只补「确实没装上」的。
+     *
+     * v1.7.24：不再逐个手写"补哪几个"，改成把"开着但没装上"的项交给 {@link Hot} 统一补装。
+     * 以前只补了 4 项（悬浮底栏 / 主页底栏 / 语音转文字 / 批量标签），
+     * 于是**步数、拍一拍、美化这三项即使配置到位也仍然是死的** —— 这正是「开关无效」的一部分。
      */
     static void onConfigReady() {
-        if (configRetried) return;
         if (!mainProcess) return;       // 只有主进程需要这些功能，别在 :push/:appbrand 里也补一遍
-        configRetried = true;
-        try {
-            if (!Status.ok("悬浮聊天底栏")) step(FloatingFooter::install);
-            if (!Status.ok("主页悬浮底栏")) step(HomeFloatingTab::install);
-            if (!Status.ok("自动语音转文字")) step(AutoVoiceText::install);
-            if (!Status.ok("批量分类标签")) step(BatchLabel::install);
-        } catch (Throwable ignored) {
-            // 补装失败保持原样
+        String[] keys = {
+                Prefs.K_FLOAT_FOOTER, Prefs.K_HOME_FLOAT_TAB, Prefs.K_VOICE_TEXT,
+                Prefs.K_BATCH_LABEL, Prefs.K_PAT_BLOCK, Prefs.K_THEME, Steps.K_ON,
+                Prefs.K_MEDIA, Prefs.K_DICE, Prefs.K_FIST, Prefs.K_FWD_MENU,
+        };
+        long now = System.currentTimeMillis();
+        for (String key : keys) {
+            try {
+                if (!Prefs.on(key, Prefs.def(key))) continue;
+                if (Status.ok(labelOf(key))) continue;      // 已经装上了，不用重复补
+                // 同一个键失败后 60 秒内不再重试（锚点缺失时会反复失败，别每次都白装一遍）
+                synchronized (lastTry) {
+                    Long t = lastTry.get(key);
+                    if (t != null && now - t < 60000L) continue;
+                    lastTry.put(key, now);
+                }
+                Hot.apply(null, key, true);
+            } catch (Throwable ignored) {
+                // 单项失败继续下一项
+            }
         }
         pushStatusToPanel();
+    }
+
+    /** 每个键上次补装时间（失败退避用）。 */
+    private static final java.util.Map<String, Long> lastTry = new java.util.HashMap<>();
+
+    /** 键 → 面板上的功能名（补装前用来查"是不是已经装上了"）。 */
+    private static String labelOf(String key) {
+        if (Prefs.K_MEDIA.equals(key)) return "自动查看原图";
+        if (Prefs.K_DICE.equals(key) || Prefs.K_FIST.equals(key)) return "骰子/猜拳";
+        if (Prefs.K_FWD_MENU.equals(key)) return "转发增强";
+        if (Prefs.K_FLOAT_FOOTER.equals(key)) return "悬浮聊天底栏";
+        if (Prefs.K_HOME_FLOAT_TAB.equals(key)) return "主页悬浮底栏";
+        if (Prefs.K_VOICE_TEXT.equals(key)) return "自动语音转文字";
+        if (Prefs.K_BATCH_LABEL.equals(key)) return "批量分类标签";
+        if (Prefs.K_PAT_BLOCK.equals(key)) return "拍一拍防误触";
+        if (Prefs.K_THEME.equals(key)) return "界面美化";
+        if (Steps.K_ON.equals(key)) return "运动步数";
+        return key;
     }
 
     /** 扫描完成后，把当时因为「类没找到」而没装上的功能补装一次（只补一次）。 */
@@ -289,18 +350,26 @@ final class Features {
         try {
             final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
             h.postDelayed(new Runnable() {
+                /** 下一次的间隔：有变化回到 3 分钟，没变化逐步退到 15 分钟（v1.7.25）。 */
+                long interval = 180000L;
                 @Override
                 public void run() {
+                    boolean changed = false;
                     try {
                         // 命中数变了、或者有新的诊断备注 → 推一份新快照。
                         // 以前只看命中数，「没命中」的原因永远传不出来。
                         if (mainProcess && (Probe.totalHits() != pushedHits || Status.consumeNoteDirty())) {
                             pushStatusToPanel();
+                            changed = true;
                         }
                     } catch (Throwable ignored) {
                         // 推送失败不影响任何功能
                     }
-                    h.postDelayed(this, 300000L);
+                    // 没变化时越推越慢：这些广播在 MIUI 上本来就可能被 Greezer 丢掉，
+                    // 既吵又白耗电；有变化立刻回到 3 分钟窗口。
+                    if (changed) interval = 180000L;
+                    else interval = Math.min(900000L, interval * 2);
+                    h.postDelayed(this, interval);
                 }
             }, 180000L);
         } catch (Throwable ignored) {
@@ -344,11 +413,22 @@ final class Features {
     static void pushStatusToPanel() {
         try {
             if (app == null || !mainProcess) return;   // 只让主进程写 status.txt
-            String sb = Status.render();
+            final String sb = Status.render();
             if (sb == null || sb.isEmpty()) return;
-            // 走广播（CfgBus.STATUS）：微信看不见模块包，BgProvider.call 在微信侧是
-            // Unknown authority（v1.4 起 status.txt 就没更新过，异常被吞了）。
-            CfgBus.pushStatus(app, sb.toString());
+            final android.content.Context ctx = app;
+            // v1.7.32：Provider 优先（forceQueryable 后微信可见），失败再退回广播。
+            // Provider 的落盘在模块进程做，不在微信主线程等 IPC/fsync。
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                try {
+                    Veil.thread(new Runnable() {
+                        @Override public void run() { deliverStatus(ctx, sb); }
+                    }, true).start();
+                } catch (Throwable t) {
+                    deliverStatus(ctx, sb);
+                }
+            } else {
+                deliverStatus(ctx, sb);
+            }
             pushedHits = Probe.totalHits();
             Log.d("svc-core: status pushed to panel (" + Status.armed() + "/" + Status.all().size() + ")");
         } catch (Throwable t) {
@@ -356,12 +436,37 @@ final class Features {
         }
     }
 
+    private static void deliverStatus(android.content.Context ctx, String text) {
+        if (Storage.providerAllowed()) {
+            try {
+                android.os.Bundle in = new android.os.Bundle();
+                in.putString("status", text);
+                android.os.Bundle out = ctx.getContentResolver().call(
+                        BgProvider.uriOf(BgProvider.PATH_ALL), "pushStatus", null, in);
+                if (out != null && out.getBoolean("ok", false)) {
+                    Storage.providerSucceeded();
+                    return;
+                }
+            } catch (Throwable ignored) {
+                // provider 不可用：退回广播
+            }
+            Storage.providerFailed();
+        }
+        CfgBus.pushStatus(ctx, text);
+    }
+
     /** 微信主进程判定：拿不到进程名就当主进程（保持原来的行为）。 */
     private static boolean isMainProcess(Context ctx) {
         try {
             String p = android.app.Application.getProcessName();
-            if (p == null || p.isEmpty()) p = ctx.getPackageName();
-            return p.equals(ctx.getPackageName());
+            String pkg = ctx.getPackageName();
+            if (p == null || p.isEmpty()) return true;
+            if (p.equals(pkg)) return true;
+            // v1.7.27：个别容器（太极/虚拟空间、部分双开壳）会把进程名改成
+            // "<容器>:<包名>" 或者 "<包名>" 的变体。以前只认严格相等，
+            // 于是"主进程"被判成 false —— 面板/主题/美化/转发等 12 项整体不装，
+            // 表现是"模块加载了但界面功能全无"。这里放宽到"以 :<包名> 结尾"。
+            return p.endsWith(":" + pkg) || p.endsWith("/" + pkg);
         } catch (Throwable t) {
             return true;
         }

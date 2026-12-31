@@ -13,6 +13,7 @@ final class Limits {
     private static final int WIDE = 9999;
 
     static void install() throws Throwable {
+        if (Once.done("limits", Features.epoch())) return;
         ClassLoader cl = Features.loader;
         int n = 0;
 
@@ -20,6 +21,7 @@ final class Limits {
         n += widenMethod(cl, S.WX_P10, "Z0");
         n += widenField(cl, S.WX_P7, "p1");
 
+        if (n > 0) Once.mark("limits", Features.epoch());
         Status.set("放宽本地限制", n > 0);
         Status.note("放宽本地限制", n > 0 ? "已放宽 " + n + " 处上限" : "当前微信版本未适配（类名已变）");
         Log.d("svc-limits: armed=" + n);

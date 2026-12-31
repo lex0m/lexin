@@ -46,9 +46,11 @@ final class EmojiGame {
     private static volatile Method panelMethod;
 
     static void install() {
+        if (Once.done("emoji", Features.epoch())) return;
         int panel = hookPanel();
         int rng = hookRng();
         int armed = panel + rng;
+        if (armed > 0) Once.mark("emoji", Features.epoch());
         Status.armed("骰子/猜拳", armed);
         Status.note("骰子/猜拳", "选择框 " + panel + " · 随机数 " + rng);
         Log.d(T + "armed=" + armed + " panel=" + panel + " rng=" + rng);
@@ -178,8 +180,11 @@ final class EmojiGame {
         Class<?> owner = Anchors.cls(Anchors.RNG);
         Method q = Silent.method(owner, "Q", int.class, int.class);
         if (q == null) {
-            Log.d(T + "rng anchor missing");
-            return 0;
+            // v1.7.24 兜底：锚点缺失（8.0.72 的 rng 槽位表里就没有）时，退到 java.util.Random。
+            // 只在「用户刚选了点数」的 3 秒窗口内生效，且只认骰子(6)/猜拳(3) 的量级，
+            // 其它随机数一律原样放行 —— 判错的代价必须小到看不见。
+            Log.d(T + "rng anchor missing -> framework fallback");
+            return hookRngFallback();
         }
         try {
             q.setAccessible(true);
@@ -206,6 +211,55 @@ final class EmojiGame {
         }
     }
 
+    /**
+     * 框架随机数兜底（v1.7.24）。
+     *
+     * 命中条件全部收窄：
+     *   · 用户刚在选择框里点了具体点数（parked ≥ 0，3 秒内）
+     *   · 随机数的上界与游戏对得上（骰子 ≥6，猜拳 ≥3）
+     * 满足才覆盖，其余调用一律返回宿主自己的值。
+     */
+    private static int hookRngFallback() {
+        if (!Once.claimForever("emoji-rng-fb")) return 0;
+        int n = 0;
+        try {
+            for (final Method m : java.util.Random.class.getDeclaredMethods()) {
+                if (!"nextInt".equals(m.getName())) continue;
+                if (m.getParameterCount() != 1 || m.getParameterTypes()[0] != int.class) continue;
+                m.setAccessible(true);
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        try {
+                            int game = parkedGame;
+                            if (game == 0) return;
+                            if (!Prefs.onDefault(game == 1 ? Prefs.K_DICE : Prefs.K_FIST)) return;
+                            if (System.currentTimeMillis() > parkedExpiry) return;
+                            int bound = Silent.asInt(p.args[0]);
+                            int want = game == 1 ? 6 : 3;
+                            if (bound < want) return;              // 量级不对：不是这一局
+                            int v = parked.getAndSet(-1);
+                            if (v < 0 || v >= bound) return;
+                            parkedGame = 0;
+                            p.setResult(Integer.valueOf(v));
+                            Status.hit("骰子/猜拳");
+                            Log.d(T + "rng fallback consumed v=" + v + " bound=" + bound);
+                        } catch (Throwable ignored) {
+                            // 不覆盖，交给宿主
+                        }
+                    }
+                });
+                n++;
+            }
+        } catch (Throwable ignored) {
+            // 没有可用重载就算了
+        }
+        return n > 0 ? 1 : 0;
+    }
+
+    /** 0=没选 / 1=骰子 / 2=猜拳（兜底路径要用它决定量级）。 */
+    private static volatile int parkedGame = 0;
+
     private static void prompt(final Context ctx, final XC_MethodHook.MethodHookParam param,
                                final boolean dice) {
         Status.hit("骰子/猜拳");        // 选择框真的弹出来了才算命中
@@ -228,6 +282,7 @@ final class EmojiGame {
                                         // v1.6.0 重构时把这两步映射丢了，FIST_ORDER 定义了从没用过
                                         // —— 猜拳石头/布错位、骰子整体偏移一格。按 v1.3 的实现改回来。
                                         parked.set(dice ? (which - 1) : FIST_ORDER[which]);
+                                        parkedGame = dice ? 1 : 2;
                                         parkedExpiry = System.currentTimeMillis() + 5000L;
                                     }
                                     finish(param);

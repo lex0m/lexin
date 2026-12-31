@@ -41,10 +41,14 @@ public class ConvertActivity extends Activity {
     private static boolean libLoaded = true;
 
     static {
-        try {
-            System.loadLibrary("lexinaudio");
-        } catch (Throwable t) {
-            libLoaded = false;
+        if (!Compat.is64Bit()) {
+            libLoaded = false;                     // 32 位进程没有 arm64 的 lexinaudio
+        } else {
+            try {
+                System.loadLibrary("lexinaudio");
+            } catch (Throwable t) {
+                libLoaded = false;
+            }
         }
     }
 

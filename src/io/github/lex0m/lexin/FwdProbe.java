@@ -123,7 +123,7 @@ final class FwdProbe {
             StringBuilder sb = new StringBuilder();
             int n = 0;
             for (StackTraceElement e : st) {
-                if (e.getClassName().startsWith("io.github.lex0m.lexin")) continue;   // 自己的帧不要
+                if (e.getClassName().startsWith(Veil.PKG)) continue;   // 自己的帧不要
                 sb.append(e.getClassName()).append('#').append(e.getMethodName()).append(" <- ");
                 if (++n >= 12) break;
             }

@@ -282,23 +282,28 @@
    "simple": "^[A-Za-z0-9_$]{2,24}$"
   },
   "sns_db": {
-   "method": "A(java.lang.String,java.lang.String):boolean",
+   "method": "*(java.lang.String,java.lang.String):boolean",
    "multi": true,
    "note": "一个版本里可能同时存在多个库对象，全挂上",
    "pkg": "",
    "scan": true,
    "seed": [
     "t93.l",
-    "ae.s"
+    "ae.s",
+    "md3.l"
    ],
    "simple": "^[a-z0-9]{1,4}$"
   },
   "sns_db2": {
-   "method": "H(java.lang.String,java.lang.String,java.lang.Object[]):boolean",
+   "method": "*(java.lang.String,java.lang.String,java.lang.Object[]):boolean",
    "multi": true,
    "note": "与 sns_db 同一批类，靠种子/表定位",
    "pkg": "",
    "scan": false,
+   "seed": [
+    "t93.l",
+    "md3.l"
+   ],
    "simple": "^[a-z0-9]{1,4}$"
   },
   "sport_detector": {
@@ -336,6 +341,20 @@
    "strings": [
     "MicroMsg.SqliteDB",
     "sql is null "
+   ]
+  },
+  "stealth_extra": {
+   "methods": [
+    "a",
+    "b",
+    "c"
+   ],
+   "note": "8.0.80 补丁 dex 额外检测入口（Tinker/HotPatch）",
+   "pkg": "",
+   "scan": false,
+   "simple": "^.+$",
+   "strings": [
+    "Tinker instance in core is not initialized."
    ]
   },
   "sysmsg_parser": {
@@ -868,18 +887,102 @@
     "sport_push_detector": "com.tencent.mm.plugin.sport.model.m",
     "sport_util": "com.tencent.mm.plugin.sport.model.c0",
     "sqlite_db_wrapper": "ai5.d0",
+    "stealth_extra": [
+     "sn0.n#a",
+     "sn0.n#b",
+     "sn0.n#c"
+    ],
     "sysmsg_parser": "com.tencent.mm.sdk.platformtools.ja",
     "transform_component": "com.tencent.mm.ui.chatting.component.gp",
     "voice_path": [
      "mc0.b#fk",
      "mc0.b#hk"
     ],
-    "xposed_check": "com.tencent.mm.app.j3#a",
+    "xposed_check": "com.tencent.mm.app.j3#a"
+   }
+  },
+  "8.0.81": {
+   "code": 3240,
+   "slots": {
+    "ad_appbrand": "com.tencent.mm.plugin.appbrand.h7#S2",
+    "ad_open": "ze1.j",
+    "add_contact_label": "zk3.a",
+    "api_manager": "com.tencent.mm.ui.chatting.manager.c",
+    "care_mode": "com.tencent.mm.plugin.setting.ui.setting.SettingsCareModeIntro",
+    "chat_adapter": "com.tencent.mm.ui.chatting.adapter.k",
+    "chat_bind_mvvm": "kr5.g#h",
+    "chat_binder": "cz.d",
+    "chat_footer": "com.tencent.mm.pluginsdk.ui.chat.ChatFooter",
+    "chat_menu": [
+     "com.tencent.mm.ui.chatting.component.uh",
+     "com.tencent.mm.ui.chatting.gallery.ImageGalleryUI$62",
+     "com.tencent.mm.ui.chatting.jc",
+     "com.tencent.mm.ui.chatting.viewitems.cd",
+     "com.tencent.mm.ui.chatting.viewitems.pk",
+     "com.tencent.mm.ui.chatting.viewitems.sk",
+     "com.tencent.mm.ui.chatting.viewitems.yn"
+    ],
+    "chat_menu_select": [
+     "com.tencent.mm.ui.chatting.component.j",
+     "com.tencent.mm.ui.chatting.component.vh",
+     "com.tencent.mm.ui.chatting.component.xc",
+     "com.tencent.mm.ui.chatting.gallery.v",
+     "com.tencent.mm.ui.chatting.sd",
+     "com.tencent.mm.ui.chatting.viewitems.bq",
+     "com.tencent.mm.ui.chatting.viewitems.ct",
+     "com.tencent.mm.ui.chatting.viewitems.fc",
+     "com.tencent.mm.ui.chatting.viewitems.ga",
+     "com.tencent.mm.ui.chatting.viewitems.go",
+     "com.tencent.mm.ui.chatting.viewitems.he",
+     "com.tencent.mm.ui.chatting.viewitems.jk",
+     "com.tencent.mm.ui.chatting.viewitems.me",
+     "com.tencent.mm.ui.chatting.viewitems.oa",
+     "com.tencent.mm.ui.chatting.viewitems.qk",
+     "com.tencent.mm.ui.chatting.viewitems.r0",
+     "com.tencent.mm.ui.chatting.viewitems.ro",
+     "com.tencent.mm.ui.chatting.viewitems.s4",
+     "com.tencent.mm.ui.chatting.viewitems.sp",
+     "com.tencent.mm.ui.chatting.viewitems.tk",
+     "com.tencent.mm.ui.chatting.viewitems.ub",
+     "com.tencent.mm.ui.chatting.viewitems.uh",
+     "com.tencent.mm.ui.chatting.viewitems.yo",
+     "com.tencent.mm.ui.chatting.viewitems.zk",
+     "com.tencent.mm.ui.chatting.wd"
+    ],
+    "chat_quick_select": "com.tencent.mm.ui.chatting.component.b1",
+    "chatting_adapter_v3": "com.tencent.mm.ui.chatting.adapter.k",
+    "chatting_context": "sp5.d",
+    "client_check": "o61.u#B7",
+    "core_storage": "jr0.a0",
+    "dice_builder": "ys5.f1#a",
+    "emoji_panel": "hs.p",
+    "gallery": "com.tencent.mm.ui.chatting.gallery.ImageGalleryUI",
+    "matrix_hookcheck": "fx0.u0#a",
+    "mm_kernel": "jr0.i1",
+    "modify_contact_label": "zk3.e",
+    "msg": "com.tencent.mm.storage.i9",
+    "net_scene_queue": "com.tencent.mm.modelbase.t1",
+    "qr_scan": "xc4.v",
+    "revoke_handler": "o61.u#d",
+    "rng": "com.tencent.mm.sdk.platformtools.d9",
+    "send_scene": "i81.s0",
+    "send_service": "k81.b0#hk",
+    "sns_ad": "com.tencent.mm.plugin.sns.storage.ADInfo",
+    "sns_db": "md3.l",
+    "sns_db2": "md3.l",
+    "sport_detector": "com.tencent.mm.plugin.sport.model.g",
+    "sport_push_detector": "com.tencent.mm.plugin.sport.model.m",
+    "sport_util": "com.tencent.mm.plugin.sport.model.c0",
+    "sqlite_db_wrapper": "ym5.d0",
     "stealth_extra": [
-     "sn0.n#a",
-     "sn0.n#b",
-     "sn0.n#c"
-    ]
+     "ap0.n#a",
+     "ap0.n#b",
+     "ap0.n#c"
+    ],
+    "sysmsg_parser": "com.tencent.mm.sdk.platformtools.la",
+    "transform_component": "com.tencent.mm.ui.chatting.component.eq",
+    "voice_path": "pd0.b#Ak",
+    "xposed_check": "com.tencent.mm.app.k3#a"
    }
   }
  }

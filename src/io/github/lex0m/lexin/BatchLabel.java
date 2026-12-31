@@ -52,10 +52,11 @@ final class BatchLabel {
     private static volatile boolean dbHooked = false;
 
     static void install() {
+        if (Once.done("batch", Features.epoch())) return;
         // v1.6 懒挂载：确认配置是关的就不挂（拿不到配置时维持旧行为，免得饿死用户开着的功能）
         if (Storage.confident() && !Prefs.onDefault(Prefs.K_BATCH_LABEL)) {
             Status.armed("批量分类标签", 0);
-            Status.note("批量分类标签", "未开启（默认关，开了重启微信才挂）");
+            Status.note("批量分类标签", "未开启（默认关，打开开关即刻生效）");
             return;
         }
 
@@ -69,6 +70,7 @@ final class BatchLabel {
         boolean ok = cMmKernel != null && cCoreStorage != null && cSqliteDbWrapper != null
                 && cNetSceneQueue != null && cAddContactLabel != null && cModifyContactLabel != null;
         if (ok) ok = hookGetStorage();
+        if (ok) Once.mark("batch", Features.epoch());
         Status.set("批量分类标签", ok);
         Status.note("批量分类标签", ok ? "可批量给好友打标签（官方接口）" : "当前微信版本未适配");
         Log.d(T + "install ok=" + ok);

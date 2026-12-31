@@ -29,11 +29,16 @@ final class Theme {
     /** 标题栏着色（0 = 不动）。 */
     static final String K_BAR_TINT = "theme_bar_tint";
 
+    /** v1.7.24：同一代加载器只挂一次（热生效 / 配置补装会重复调用）。 */
+    private static volatile int installedEpoch = -1;
+
     static void install() throws Throwable {
         if (!Prefs.on(Prefs.K_THEME, false)) {
             Log.d(T + "master switch off");
             return;
         }
+        if (installedEpoch == Features.epoch()) return;
+        installedEpoch = Features.epoch();
         int n = 0;
         n += hookChatBackground();
         n += hookHomeUI();

@@ -35,10 +35,18 @@ final class DexFind {
      * 这里显式加载一次（幂等，重复加载无害）。
      */
     static {
-        try {
-            System.loadLibrary("dexkit");
-        } catch (Throwable t) {
-            lastError = "loadLibrary: " + t.getClass().getSimpleName();
+        // v1.7.27：32 位进程里这个 .so 根本不存在（lib/ 只有 arm64-v8a），
+        // 以前每次都 loadLibrary 一次再吞掉 UnsatisfiedLinkError —— 白抛一次，
+        // 还会让 {Anchors} 的"现找"预算一直抱着一个不可能成功的路径。
+        if (!Compat.is64Bit()) {
+            lastError = "32 位进程没有 arm64 库";
+            failed = true;
+        } else {
+            try {
+                System.loadLibrary("dexkit");
+            } catch (Throwable t) {
+                lastError = "loadLibrary: " + t.getClass().getSimpleName();
+            }
         }
     }
 
@@ -175,6 +183,43 @@ final class DexFind {
             cache.clear();
         }
         Log.d(T + "cache cleared");
+    }
+
+    /**
+     * 换 ClassLoader 时连 DexKit bridge 一起重建：bridge 创建时绑定了旧的 cl，
+     * 只清 cache 会继续扫旧 loader 的 dex，学到的类名挂到死类上。
+     */
+    static void resetBridge() {
+        Object old = bridge;
+        bridge = null;
+        failed = false;
+        lastError = "";
+        resetCache();
+        if (old != null) {
+            try {
+                java.lang.reflect.Method close = old.getClass().getMethod("close");
+                close.setAccessible(true);
+                close.invoke(old);
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    /**
+     * 一句状态（v1.7.27）：空串 = 正常可用；非空 = 不可用及原因。
+     *
+     * 为什么需要：DexKit 是 native 的，**32 位微信进程或 ABI 不匹配时根本加载不了**。
+     * 以前这种情况只在 logcat 里留一行，面板仍然显示"自动适配中"，
+     * 用户会一直等一个永远不会来的结果。现在由 {@link Env#report()} 直接说出来。
+     */
+    static String status() {
+        if (!lastError.isEmpty()) return "dexkit 不可用（" + lastError + "）";
+        if (failed) return "dexkit 不可用（初始化失败）";
+        return "";
+    }
+
+    /** 能力探测用的显式接口（不触发 bridge 创建，避免为了一行状态去扫 dex）。 */
+    static boolean available() {
+        return lastError.isEmpty() && !failed;
     }
 
     private DexFind() {}

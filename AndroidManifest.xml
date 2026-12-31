@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.lex0m.lexin"
-    android:versionCode="71"
-    android:versionName="1.7.22">
+    android:versionCode="81"
+    android:versionName="1.7.32">
 
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
 
@@ -86,11 +86,20 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- 信箱兜底扫描（v1.7.27）：JobScheduler 每 15 分钟一次，不是前台服务，
+             不受 Android 15 的 dataSync 配额与 35+ 开机限制。 -->
+        <service
+            android:name=".WatchJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <receiver
             android:name=".BootReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 
@@ -115,6 +124,7 @@
             android:name=".BgProvider"
             android:authorities="io.github.lex0m.lexin.bg"
             android:exported="true"
+            android:forceQueryable="true"
             android:grantUriPermissions="true" />
 
         <!-- 语音转 MP3：由微信进程里的模块拉起（跨进程做解码，微信进程保持零 native） -->
